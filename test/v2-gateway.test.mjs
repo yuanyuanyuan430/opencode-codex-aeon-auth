@@ -5,6 +5,7 @@ import path from "node:path"
 import test from "node:test"
 import { createGatewayServer, GatewayStateStore } from "../gateway.mjs"
 import { CodexAeonPlugin } from "../index.mjs"
+import { executeProtocolRequest, parseChatRequest } from "../lib/translator.mjs"
 import { RPC_METHODS } from "../lib/constants.mjs"
 import { makeMockAsbFetch } from "./helpers.mjs"
 
@@ -503,4 +504,89 @@ test("a multimodal request above the cloud limit returns 413 without admission o
   assert.ok(!mock.calls.some((c) => [RPC_METHODS.ATTACH, RPC_METHODS.ADD_USER_MESSAGE].includes(c.method)))
   const { stats } = await gw.stats()
   assert.equal(stats.failoverCount, 0)
+})
+
+test("native Chat SSE forwards text and measures upstream usage without adding a wire usage event", async (t) => {
+  const mock = makeMockAsbFetch({ replyChunks: ["保留🙂<usage>"] })
+  // Deliberately use no gateway completion callback. The Response itself
+  // carries measured metadata in-process; a client cannot see or forge it.
+  const gw = await gateway(t, { pluginFactory: async ({ sessionManager }) => ({
+    auth: { loader: async () => ({ fetch: (_url, init) => executeProtocolRequest(
+      parseChatRequest(JSON.parse(init.body)), { accountId: "sse", accessToken: "test" },
+      { fetchImpl: mock.fetchImpl, sessionManager, warmPool: false },
+    ) }) },
+  }) })
+  gw.add("fixture")
+  const result = await gw.post("/v1/chat/completions", {
+    model: payload.model, messages: [{ role: "user", content: "hi" }], stream: true, stream_options: { include_usage: false },
+  })
+  const wire = await result.text()
+  assert.equal(result.status, 200)
+  assert.match(wire, /保留🙂<usage>/)
+  assert.match(wire, /data: \[DONE\]/)
+  assert.doesNotMatch(wire, /"usage":/)
+  const { stats } = await gw.stats()
+  assert.equal(stats.inputTokens, 100)
+  assert.equal(stats.outputTokens, 8)
+  assert.equal(stats.cachedInputTokens, 20)
+  assert.equal(stats.successRequests, 1)
+})
+
+test("third-party SSE forwards the exact bytes and recovers stats after an oversized split line", async (t) => {
+  const ignored = "data: " + JSON.stringify({ delta: "A".repeat(1100 * 1024) }) + "\r\n\r\n"
+  const summary = 'data: {"usage":{"input_tokens":15,"output_tokens":3}}\n\n'
+  const fault = 'data: {"type":"error","error":{"type":"api_error","code":"fixture_end","message":"断流🙂"}}'
+  const source = Buffer.from(ignored + summary + fault)
+  const chunks = []
+  const prefixBytes = Buffer.byteLength(ignored)
+  for (let i = 0; i < prefixBytes; i += 4096) chunks.push(source.subarray(i, Math.min(prefixBytes, i + 4096)))
+  for (let i = prefixBytes; i < source.length; i++) chunks.push(source.subarray(i, i + 1))
+  const gw = await gateway(t, { pluginFactory: plugin(() => {
+    let i = 0
+    return new Response(new ReadableStream({ pull(ctrl) {
+      if (i < chunks.length) ctrl.enqueue(chunks[i++])
+      else ctrl.close()
+    } }), { headers: { "content-type": "text/event-stream", "x-native-outcome": "ignore-this-header" } })
+  }) })
+  gw.add("fixture")
+  const response = await gw.post("/responses", { ...payload, stream: true })
+  assert.ok(Buffer.from(await response.arrayBuffer()).equals(source))
+  const { stats } = await gw.stats()
+  assert.equal(stats.inputTokens, 15)
+  assert.equal(stats.outputTokens, 3)
+  assert.equal(stats.errorRequests, 1)
+  assert.equal(stats.errorLogs[0].message, "断流🙂")
+  assert.equal(stats.errorLogs[0].errorCode, "fixture_end")
+})
+
+test("native streamed failures preserve the protocol-specific error and the successful HTTP status in metrics", async (t) => {
+  const mock = makeMockAsbFetch()
+  const fault = "流式传输失败"
+  const gw = await gateway(t, { fetchImpl: async (url, init) => {
+    if (JSON.parse(init.body).method !== RPC_METHODS.ATTACH) return mock.fetchImpl(url, init)
+    const frames = [
+      { itemAgentMessageDelta: { params: { turnId: "turn-1", delta: "partial-text" } } },
+      { turnCompleted: { params: { turn: { id: "turn-1", error: { message: fault, code: "INTERNAL" } } } } },
+    ]
+    return new Response(frames.map((notification) => JSON.stringify({ result: { notification } })).join("\n") + "\n", {
+      headers: { "content-type": "application/x-ndjson" },
+    })
+  } })
+  gw.add("fixture")
+  gw.store.updateOptions({ warm_thread_pool: false })
+  for (const [route, type, code] of [["responses", "error", "server_error"], ["chat/completions", "server_error", ""], ["messages", "api_error", ""]]) {
+    const input = route === "responses" ? { input: "test" } : { messages: [{ role: "user", content: "test" }], max_tokens: 32 }
+    const response = await gw.post("/v1/" + route, { model: payload.model, stream: true, ...input })
+    assert.equal(response.status, 200)
+    const wire = await response.text()
+    assert.match(wire, /partial-text/)
+    assert.ok(wire.includes(fault))
+    const { stats } = await gw.stats()
+    const entry = stats.errorLogs[0]
+    assert.equal(entry.status, 200)
+    assert.equal(entry.errorType, type)
+    assert.equal(entry.errorCode || "", code)
+    assert.ok(entry.message.includes(fault))
+  }
+  assert.equal((await gw.stats()).stats.errorRequests, 3)
 })

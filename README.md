@@ -93,6 +93,7 @@ Then run `opencode auth login`.
 - **Namespace-Preserving Tool Loop**: Full client tool-calling via `Prewarm.dynamicTools` + `Attach` `serverRequest.itemToolCall` + `ThreadService/RespondServerRequest` across OpenAI Responses `function_call` / `custom_tool_call`, OpenAI Chat `tool_calls`, and Anthropic `tool_use` (including parallel tool calls and automatic fallback replay if a parked cloud turn expires). Codex namespace/tool groups (e.g. `collaboration`, `mcp__codex_app`) stay namespaced end to end. Client tools and namespaces that collide with the backend's built-in names (e.g. `exec_command`, `apply_patch`, `shell`, `collaboration`) are registered under a `client_` alias and restored before they reach the client, so the model never calls the cloud sandbox's unusable built-in version. Freeform `custom` tools (e.g. `apply_patch`, `exec`) are bridged through a single `input` string field.
 - **Context Safety**: Oversized tool results are capped head+tail (80K chars) with inline base64 images replaced by a marker, and old conversation history is compacted or trimmed to fit the model's context window with an explicit omission note instead of failing upstream with a context-length error.
 - **Verified Windows**: The catalog and replay budget use the observed cloud windows: 475,000 tokens for 6.2-Sol, 6.1-Sol and 6.1-Terra; 258,400 for 6.2-Astra, 6-Astra, 6-Sol and 6-Luna. Instructions and reply headroom consume part of that window. An account's smaller live window takes precedence.
+- **Large streamed results**: The reader scans received packets once and accounts for the existing per-record budget in UTF-8 bytes. Native SSE usage/error metrics come from the translator without reparsing the outgoing payload; third-party streams retain the wire observer.
 - **Gateway Reliability**: Default routes can switch accounts when setup stalls before submission; running inference and active tool continuations are not cut short by this deadline. The selected model, effort, and requested tier are unchanged. Oversized image batches fail explicitly with HTTP 413 instead of losing any images; send smaller attachments or split the batch.
 - **Hot Continuations**: A completed Responses turn can retain its live Attach for its next `previous_response_id` request, skipping Resume and Attach when still healthy. Cold recovery keeps a bounded, complete replay snapshot (including input images) and forks older response IDs onto a fresh thread. If a snapshot is unavailable after eviction or restart and the thread cannot be resumed, the client gets HTTP 404 with instructions to resend full history, not an answer from incomplete context.
 - **Server-side Image Generation**: The cloud backend's built-in image tool surfaces as OpenAI Responses `image_generation_call` items (base64 `result` + `revised_prompt`), Chat Completions `message.images` data URLs, and Anthropic `image` content blocks, in both streaming and non-streaming modes. Later turns keep a lightweight image marker instead of replaying the image bytes.
@@ -124,6 +125,11 @@ Then run `opencode auth login`.
 ## Development & Testing
 
 Requires Node.js 22+; the plugin itself has no runtime dependencies (ESLint is a dev tool only). The suite mocks Codex Cloud, so it needs no account. Run `node bench/gateway-reliability.mjs` for a local, credential-free comparison of setup failover and statistics batching.
+
+Two offline benchmarks isolate large streaming payloads. Given a clean previous checkout, run
+`node bench/stream-frames.mjs --baseline /path/to/previous` for the parser and
+`node bench/gateway-stream.mjs --baseline /path/to/previous` for complete localhost HTTP delivery with a fixed mock upstream.
+Both alternate builds and verify the decoded output, including non-ASCII text. Neither measures internet or model latency.
 
 ```bash
 npm ci

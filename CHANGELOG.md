@@ -6,7 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Fragmented Attach streams are decoded in linear time. Multi-megabyte records no longer repeatedly scan the bytes already received, and the standalone gateway forwards its own SSE without decoding it again for usage statistics. No model, tier or context-window changes.
+
 ### Fixed
+- Apply the existing 64 MiB NDJSON limit to encoded bytes consistently across packet boundaries. Stopping early or rejecting a malformed record cancels the underlying reader; an aborted partial read is not reported as successful EOF.
 - Incremental Responses branches no longer attach to an advanced or already leased thread. Cold recovery retains complete bounded history and reports unavailable snapshots instead of replaying only the most recent turn.
 - Image attachments survive text compaction. If the final upload would exceed the transport budget, reject it intact.
 - The standalone gateway batches statistics writes and uses a setup-only deadline for default account failover before a turn is submitted.

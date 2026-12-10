@@ -8,6 +8,7 @@ import { Readable } from "node:stream"
 import { StringDecoder } from "node:string_decoder"
 import { fileURLToPath } from "node:url"
 import { CodexAeonPlugin } from "./index.mjs"
+import { streamOutcomes } from "./lib/protocol/stream-outcome.mjs"
 import { ReplayCache } from "./lib/aeon/replay-cache.mjs"
 import { AeonChildSessionManager } from "./lib/aeon/session.mjs"
 import { listLiveModels } from "./lib/aeon-client.mjs"
@@ -954,7 +955,7 @@ function mergeUsageSnapshot(target, candidate) {
   }
 }
 
-async function pipeWebResponse(webRes, nodeRes, { onFinish, signal } = {}) {
+async function pipeWebResponse(webRes, nodeRes, { onFinish, signal, usageKnown = false } = {}) {
   const outHeaders = { ...SECURITY_HEADERS }
   webRes.headers.forEach((value, key) => {
     const lower = key.toLowerCase()
@@ -977,8 +978,9 @@ async function pipeWebResponse(webRes, nodeRes, { onFinish, signal } = {}) {
   }
 
   const ct = String(webRes.headers.get("content-type") || "").toLowerCase()
-  const isSse = ct.includes("text/event-stream")
-  const isJson = ct.includes("application/json")
+  const nativeOutcome = streamOutcomes.get(webRes)
+  const isSse = !nativeOutcome && ct.includes("text/event-stream")
+  const isJson = ct.includes("application/json") && (!webRes.ok || !usageKnown)
   const sseDecoder = isSse ? new StringDecoder("utf8") : null
   let sseTail = ""
   let skippingLine = false
@@ -1012,10 +1014,10 @@ async function pipeWebResponse(webRes, nodeRes, { onFinish, signal } = {}) {
     if (!webRes.ok && !capturedError) capturedError = `HTTP ${webRes.status}`
     onFinish?.({
       status: webRes.status,
-      usage: estimatedUsage ? null : capturedUsage,
-      error: capturedError,
-      errorType: capturedErrorType,
-      errorCode: capturedErrorCode,
+      usage: nativeOutcome ? nativeOutcome.usage : estimatedUsage ? null : capturedUsage,
+      error: nativeOutcome?.error || capturedError,
+      errorType: nativeOutcome?.errorType || capturedErrorType,
+      errorCode: nativeOutcome?.errorCode || capturedErrorCode,
     })
   }
 
@@ -1038,20 +1040,25 @@ async function pipeWebResponse(webRes, nodeRes, { onFinish, signal } = {}) {
   }
 
   const readable = Readable.fromWeb(webRes.body)
-  readable.on("data", (chunk) => {
+  if (isSse || isJson) readable.on("data", (chunk) => {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     if (isSse) {
-      sseTail += sseDecoder.write(buf)
-      let nl
-      while ((nl = sseTail.indexOf("\n")) !== -1) {
-        const line = sseTail.slice(0, nl).trim()
-        sseTail = sseTail.slice(nl + 1)
-        if (!skippingLine) processSseLine(line)
-        skippingLine = false
-      }
-      if (skippingLine || sseTail.length > 1024 * 1024) {
+      // A retained suffix contains no newline. Scan the new fragment only.
+      const fragment = sseDecoder.write(buf)
+      let pos = 0, nl
+      while ((nl = fragment.indexOf("\n", pos)) !== -1) {
+        if (!skippingLine) processSseLine((sseTail + fragment.slice(pos, nl)).trim())
         sseTail = ""
-        skippingLine = true
+        skippingLine = false
+        pos = nl + 1
+      }
+      if (!skippingLine) {
+        if (sseTail.length + (fragment.length - pos) > 1024 * 1024) {
+          sseTail = ""
+          skippingLine = true
+        } else {
+          sseTail += fragment.slice(pos)
+        }
       }
     } else if (isJson && jsonBytes < 1024 * 1024) {
       jsonChunks.push(buf.subarray(0, 1024 * 1024 - jsonBytes))
@@ -1884,6 +1891,7 @@ export async function createGatewayServer({
       }
 
       await pipeWebResponse(webRes, res, {
+        usageKnown: upstreamUsage !== undefined,
         signal: reqAbort.signal.aborted ? undefined : reqAbort.signal,
         onFinish: (result) => store.recordRequestStats({
           ...requestStats, ...routeInfo, ...result, error: attemptError || result.error,
