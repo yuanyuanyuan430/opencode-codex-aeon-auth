@@ -27,8 +27,12 @@ test("history budgets include role labels, separators, JSON escapes and the inpu
 })
 
 test("observations can lower the 475K and 272K windows and cannot raise them", () => {
-  for (const [model, window] of [["gpt-6.2-sol", 475000], ["gpt-6.2-astra", 272000]]) {
+  for (const [model, window] of [
+    ["gpt-6.2-sol", 475000], ["gpt-6.1-sol", 475000], ["gpt-6.1-terra", 475000],
+    ["gpt-6.2-astra", 258400], ["gpt-6-astra", 258400], ["gpt-6-sol", 258400], ["gpt-6-luna", 258400],
+  ]) {
     const advertised = computeHistoryCharBudget({ model })
+    assert.equal(advertised, computeHistoryCharBudget({ model: "gpt-6.2-sol", observedContextWindow: window }))
     assert.equal(computeHistoryCharBudget({ model, observedContextWindow: window }), advertised)
     assert.equal(computeHistoryCharBudget({ model, observedContextWindow: 2000000 }), advertised)
     assert.ok(computeHistoryCharBudget({ model, observedContextWindow: window - 10000 }) < advertised)
@@ -43,9 +47,11 @@ test("all parsers budget a CJK replay by model while retaining the complete filt
     const items = astra.inputItems
     assert.match(items[0].text.text, /^首轮[\s\S]*truncated[\s\S]*结束$/)
     assert.ok(items[0].text.text.isWellFormed())
-    assert.ok(wireTokens(items) <= 272000 - AEON_CLOUD_BASELINE_TOKENS - 24000)
+    assert.ok(wireTokens(items) <= 258400 - AEON_CLOUD_BASELINE_TOKENS - 24000)
     assert.equal(astra.filteredTurns[0].text, content)
-    assert.equal(parse({ ...body, model: "gpt-6.2-sol" }).inputItems[0].text.text, content)
+    for (const model of ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol"]) {
+      assert.equal(parse({ ...body, model }).inputItems[0].text.text, content)
+    }
   }
 })
 
@@ -106,4 +112,51 @@ test("exhausted fixed overhead cannot turn the legacy allowance into unlimited h
   assert.ok(maxChars > 0)
   assert.ok(formatConversationToInput(parsed.filteredTurns, { maxChars })[0].text.text.length <= maxChars)
   assert.throws(() => buildHistoryInput(parsed, 16000), { code: "context_length_exceeded", httpStatus: 400 })
+})
+
+test("wire-cost caps preserve exact JSON escapes and never cut a surrogate pair", () => {
+  const text = ('head\\\t\u0001漢𠀀"\n' + 'a'.repeat(249) + '😀').repeat(12) + 'tail\n'
+  const turns = [turn("user", text)]
+  const full = formatConversationToInput(turns)
+  const exact = wireTokens(full)
+  assert.deepEqual(formatConversationToInput(turns, { maxTokens: exact }), full)
+  for (const maxTokens of [26, 43, 140, 521, exact - 1]) {
+    const items = formatConversationToInput(turns, { maxTokens })
+    assert.ok(wireTokens(items) <= maxTokens)
+    assert.ok(items[0].text.text.isWellFormed())
+    assert.match(items[0].text.text, /truncated/)
+  }
+  const lone = [turn("user", "\ud800".repeat(400) + "\udc00")]
+  const items = formatConversationToInput(lone, { maxTokens: 106 })
+  assert.ok(wireTokens(items) <= 106)
+  assert.match(items[0].text.text, /truncated/)
+})
+
+test("conversation cache keys distinguish actual image identity, spacing and delimiter boundaries", () => {
+  const opening = (url, text = "compare") => ({
+    role: "user",
+    content: [{ type: "input_text", text }, { type: "input_image", image_url: url }],
+  })
+  const initial = (item) => parseResponsesRequest({ input: [item] })
+  const next = (item) => parseResponsesRequest({
+    input: [item, { role: "assistant", content: "reply" }, { role: "user", content: "follow up" }],
+  })
+  const a = opening("https://example.invalid/a.png")
+  const b = opening("https://example.invalid/b.png")
+  const coldHash = initial(a).completedThreadHash("reply")
+  assert.equal(coldHash, next(a).conversationPrefixHash)
+  assert.notEqual(coldHash, next(b).conversationPrefixHash)
+  assert.notEqual(coldHash, next(opening("https://example.invalid/a.png", "compare ")).conversationPrefixHash)
+  assert.notEqual(initial(opening("x", "\ud800")).completedThreadHash("reply"),
+    initial(opening("x", "\ud801")).completedThreadHash("reply"))
+  const bundled = parseResponsesRequest({ input: "a:0\u001fuser:b" })
+  const separate = parseResponsesRequest({ input: [{ role: "user", content: "a" }, { role: "user", content: "b" }] })
+  assert.notEqual(bundled.completedThreadHash("reply"), separate.completedThreadHash("reply"))
+
+  const incremental = parseResponsesRequest({
+    input: [a, { role: "assistant", content: "reply" }, { role: "user", content: "follow up" }],
+    previous_response_id: "resp_fixture",
+  })
+  assert.equal(incremental.conversationPrefixHash, null)
+  assert.equal(incremental.latestInputItems, null)
 })

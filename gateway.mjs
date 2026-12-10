@@ -27,7 +27,7 @@ const MAX_ERROR_LOGS = 100
 const ACCOUNT_COOLDOWN_MS = { 401: 300_000, 429: 60_000, 502: 30_000, 503: 30_000, 504: 30_000 }
 const VISIBLE_OUTPUT = Symbol.for("codex-aeon.visibleOutput")
 const SESSION_COUNTERS = [
-  "hotAttachHits", "convHotAttachHits", "standbyHits", "standbyHotAttachHits", "convReuseHits",
+  "hotAttachHits", "convHotAttachHits", "chainHotAttachHits", "standbyHits", "standbyHotAttachHits", "convReuseHits",
   "overflowRecoveries", "ttftTotalMs", "ttftSamples",
 ]
 
@@ -1693,10 +1693,10 @@ export async function createGatewayServer({
       const startTime = performance.now()
       const bodyBuf = method === "GET" ? Buffer.alloc(0) : await readBody(MAX_BODY_BYTES)
       let reqModel = ""
-      let previousResponseId
+      let previousResponseId, parsedBody
       if (method === "POST" && bodyBuf.length > 0) {
         try {
-          const parsedBody = JSON.parse(bodyBuf.toString("utf8"))
+          parsedBody = JSON.parse(bodyBuf.toString("utf8"))
           reqModel = String(parsedBody?.model || "")
           if (defaultRoute && targetPath === "/v1/responses") previousResponseId = parsedBody?.previous_response_id
           const parsedMeta = summarizeIncomingPayload(targetPath, parsedBody)
@@ -1752,6 +1752,7 @@ export async function createGatewayServer({
       let upstreamUsage
       init[GATEWAY_REQUEST] = {
         startTime,
+        parsedBody,
         // Only default-route Responses can carry their history across an account switch.
         priorTurns: defaultResponseHistory.get(previousResponseId),
         onComplete({ usage, responseId, replayTurns }) {

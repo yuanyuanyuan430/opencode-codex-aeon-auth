@@ -305,7 +305,7 @@ function renderStats(payload) {
   $("kpi-ttft").textContent = s.ttftSamples ? `${fmtNum(Math.round(s.avgTtftMs))} ms` : "—"
   $("kpi-ttft-samples").textContent = `${fmtNum(s.ttftSamples)} 次首个可见事件`
   $("kpi-hot-attach").textContent = fmtNum(s.hotAttachHits)
-  $("kpi-hot-split").textContent = `会话 ${fmtNum(s.convHotAttachHits)} / 备用 ${fmtNum(s.standbyHotAttachHits)}`
+  $("kpi-hot-split").textContent = `会话 ${fmtNum(s.convHotAttachHits)} / 续接 ${fmtNum(s.chainHotAttachHits)} / 备用 ${fmtNum(s.standbyHotAttachHits)}`
   $("kpi-conv-reuse").textContent = fmtNum(s.convReuseHits)
   $("kpi-standby").textContent = `备用线程命中 ${fmtNum(s.standbyHits)}`
   $("kpi-failover").textContent = fmtNum(s.failoverCount)

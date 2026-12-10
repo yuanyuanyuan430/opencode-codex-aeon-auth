@@ -761,3 +761,32 @@ test("real gateway plugin honors account routing, Ultrafast options and caller o
     assert.equal(denied.status, 403)
   })
 })
+
+test("gateway catalog reports observed windows and highest-effort mode leaves explicit effort alone", async () => {
+  const { makeMockAsbFetch } = await import("./helpers.mjs")
+  const { RPC_METHODS } = await import("../lib/constants.mjs")
+  const mock = makeMockAsbFetch()
+  await withServer({ fetchImpl: mock.fetchImpl }, async ({ baseUrl, store, apiKey }) => {
+    store.upsertAccount({ label: "fixture", auth: { access: "fixture", accountId: "fixture" } })
+    store.updateOptions({ ultra_effort: true, fast_mode: true, ultrafast_mode: true, warm_thread_pool: false })
+    const headers = { authorization: "Bearer " + apiKey, "content-type": "application/json" }
+    const res = await fetch(baseUrl + "/v1/models", { headers })
+    const rows = (await res.json()).data
+    assert.equal(rows.find((m) => m.id === "gpt-6.2-sol").context_length, 475000)
+    assert.equal(rows.find((m) => m.id === "gpt-6.2-astra").context_length, 258400)
+    for (const [model, reasoning, expectedEffort, expectedTier] of [
+      ["gpt-6.2-sol", undefined, "ultra", "ultrafast"],
+      ["gpt-6-luna", undefined, "max", "fast"],
+      ["gpt-6.2-astra", { effort: "low" }, "low", "fast"],
+    ]) {
+      const res = await fetch(baseUrl + "/v1/responses", {
+        method: "POST", headers, body: JSON.stringify({ model, input: "OK only", reasoning }),
+      })
+      assert.equal(res.status, 200)
+      assert.equal((await res.json()).output_text, "PONG")
+      const { request } = mock.calls.findLast((c) => c.method === RPC_METHODS.ADD_USER_MESSAGE)
+      assert.equal(request.effort, expectedEffort)
+      assert.equal(request.serviceTier.string, expectedTier)
+    }
+  })
+})

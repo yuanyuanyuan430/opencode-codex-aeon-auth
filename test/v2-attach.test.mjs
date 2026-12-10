@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { setTimeout as delay } from "node:timers/promises"
 import { AeonChildSessionManager } from "../lib/aeon/session.mjs"
 import { RPC_METHODS } from "../lib/constants.mjs"
-import { executeProtocolRequest, parseChatRequest } from "../lib/translator.mjs"
+import { executeProtocolRequest, parseChatRequest, parseResponsesRequest } from "../lib/translator.mjs"
 
 const { PREWARM, ATTACH, ADD_USER_MESSAGE, RESUME, INTERRUPT_TURN } = RPC_METHODS
 const cred = { accountId: "a", accessToken: "test" }
@@ -317,4 +317,55 @@ test("a hot subscription whose worker needs resume retries the identical admissi
   assert.deepEqual(methods(), [PREWARM, ATTACH, ADD_USER_MESSAGE, ADD_USER_MESSAGE, RESUME, ATTACH, ADD_USER_MESSAGE])
   const submitted = calls.filter((c) => c.method === ADD_USER_MESSAGE)
   assert.deepEqual(submitted[1].request, submitted[2].request)
+})
+
+test("incremental Responses follow-ups reuse one reader and send only each new turn", async (t) => {
+  const { manager, streams, methods, calls, fetchImpl } = fixture(t)
+  const run = async (input, previous_response_id) => {
+    const res = await executeProtocolRequest(parseResponsesRequest({ input, previous_response_id }), cred, {
+      sessionManager: manager, fetchImpl, warmPool: false,
+    })
+    const body = await res.json()
+    assert.equal(res.status, 200, JSON.stringify(body.error))
+    assert.equal(body.status, "completed")
+    return body
+  }
+  const first = await run("one")
+  const second = await run("two", first.id)
+  const third = await run("three", second.id)
+  assert.equal(third.output_text, "answer 3")
+  assert.deepEqual(methods(), [PREWARM, ATTACH, ADD_USER_MESSAGE, ADD_USER_MESSAGE, ADD_USER_MESSAGE])
+  assert.deepEqual(calls.filter((c) => c.method === ADD_USER_MESSAGE).map((c) => c.request.input.values[0].text.text),
+    ["one", "two", "three"])
+  assert.equal(manager.metrics.chainHotAttachHits, 2)
+  assert.equal(manager.activeThreadIds.size, 0)
+  assert.equal(manager.convThreads.size, 1)
+  streams.get("th-1").controller.close()
+  await until(() => streams.get("th-1").signal.aborted)
+  assert.equal((await run("four", third.id)).output_text, "answer 4")
+  assert.deepEqual(methods().slice(-3), [RESUME, ATTACH, ADD_USER_MESSAGE])
+})
+
+test("an incremental chain cannot borrow a different thread's content-matched reader", async (t) => {
+  const { manager, methods, streams, fetchImpl, hooks } = fixture(t)
+  hooks.add = (_threadId, reader, turnId) => {
+    reply(reader, turnId, "same reply")
+    return Response.json({ turn: { id: turnId } })
+  }
+  const run = async (input, previous_response_id) => {
+    const res = await executeProtocolRequest(parseResponsesRequest({ input, previous_response_id }), cred, {
+      sessionManager: manager, fetchImpl, warmPool: false,
+    })
+    assert.equal(res.status, 200)
+    return res.json()
+  }
+  const a = await run("same")
+  const b = await run("same")
+  // Identical inputs and output replace the indexed reader with a different thread.
+  assert.equal(manager.getChain(a.id, cred.accountId).attachKey, manager.getChain(b.id, cred.accountId).attachKey)
+  const secondReader = streams.get("th-2")
+  await run("continue first", a.id)
+  assert.deepEqual(methods("th-1"), [ATTACH, ADD_USER_MESSAGE, RESUME, ATTACH, ADD_USER_MESSAGE])
+  assert.deepEqual(methods("th-2"), [ATTACH, ADD_USER_MESSAGE])
+  assert.equal(secondReader.signal.aborted, false)
 })

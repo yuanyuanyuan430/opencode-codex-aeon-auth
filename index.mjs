@@ -8,6 +8,7 @@ import {
   GATEWAY_REQUEST,
   PROVIDER_NAME,
   VIRTUAL_IMAGE_MODELS,
+  resolveDefaultReasoningEffort,
   resolveDefaultServiceTier,
 } from "./lib/constants.mjs"
 import {
@@ -320,14 +321,14 @@ export async function CodexAeonPlugin({ client, magpie, directory, allowLocalFal
         {
           key: "ultra_effort",
           default: false,
-          label: "Default Ultra reasoning effort",
+          label: "Highest supported default reasoning effort",
           labels: {
-            zh: "默认使用 Ultra 思考等级",
-            en: "Default Ultra reasoning effort",
+            zh: "默认使用模型支持的最高思考等级",
+            en: "Highest supported default reasoning effort",
           },
-          description: "Uses effort='ultra' when the caller does not specify reasoning effort.",
+          description: "Uses each model's highest supported effort when the caller does not specify it.",
           descriptions: {
-            zh: "调用方未显式传入思考等级时，默认按 effort='ultra' 发起 AddUserMessage。",
+            zh: "调用方未显式传入思考等级时，用模型支持的最高档（如 Ultra 或 Max）。",
           },
         },
         {
@@ -492,36 +493,41 @@ export async function CodexAeonPlugin({ client, magpie, directory, allowLocalFal
               return Response.json(buildModelsListResponse([...base, ...virtual]))
             }
 
-            let bodyText = ""
-            if (typeof init.body === "string") bodyText = init.body
-            else if (init.body instanceof Uint8Array || Buffer.isBuffer(init.body)) bodyText = Buffer.from(init.body).toString("utf8")
-            else if (ArrayBuffer.isView(init.body)) {
-              bodyText = Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength).toString("utf8")
-            } else if (init.body instanceof ArrayBuffer) {
-              bodyText = Buffer.from(init.body).toString("utf8")
-            } else if (input instanceof Request) bodyText = await input.text()
-
-            signal?.throwIfAborted()
-            let body = {}
-            try {
-              body = bodyText ? JSON.parse(bodyText) : {}
-            } catch {
-              return Response.json({ error: { message: "Invalid JSON request body", type: "invalid_request_error" } }, { status: 400 })
+            // A gateway request has already parsed the JSON for routing/debug. Keep
+            // the original body available to other adapters, without parsing it twice here.
+            let body = request?.parsedBody
+            if (body === undefined) {
+              let bodyText = ""
+              if (typeof init.body === "string") bodyText = init.body
+              else if (ArrayBuffer.isView(init.body)) {
+                bodyText = Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength).toString("utf8")
+              } else if (init.body instanceof ArrayBuffer) {
+                bodyText = Buffer.from(init.body).toString("utf8")
+              } else if (input instanceof Request) bodyText = await input.text()
+              try {
+                body = bodyText ? JSON.parse(bodyText) : {}
+              } catch {
+                return Response.json({ error: { message: "Invalid JSON request body", type: "invalid_request_error" } }, { status: 400 })
+              }
             }
+            signal?.throwIfAborted()
 
             if (!body || typeof body !== "object" || Array.isArray(body)) {
               return Response.json({ error: { message: "Expected a JSON object", type: "invalid_request_error" } }, { status: 400 })
             }
 
             const isImagesEndpoint = /\/images\/generations\/?$/i.test(pathname)
+            const modelId = isImagesEndpoint ? body.model || "gpt-image-2" : body.model
+            const liveModels = liveModelsCache.get(sessionAccountId(liveCred))
             const optionDefaultTier = resolveDefaultServiceTier({
-              modelId: isImagesEndpoint ? body?.model || "gpt-image-2" : body?.model,
+              modelId, liveModels,
               ultrafastMode: getBoolOption(magpie, "ultrafast_mode", false),
               fastMode: getBoolOption(magpie, "fast_mode", false),
-              liveModels: liveModelsCache.get(sessionAccountId(liveCred)),
             })
             const defaults = {
-              defaultEffort: getBoolOption(magpie, "ultra_effort", false) ? "ultra" : "medium",
+              defaultEffort: resolveDefaultReasoningEffort({
+                modelId, liveModels, ultraEffort: getBoolOption(magpie, "ultra_effort", false),
+              }),
               defaultServiceTier: optionDefaultTier,
               headerServiceTier: readHeaderValue(init, input, "x-codex-service-tier"),
               reasoningSummary: getBoolOption(magpie, "reasoning_summary", true),
