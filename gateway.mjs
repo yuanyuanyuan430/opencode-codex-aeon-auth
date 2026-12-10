@@ -3,12 +3,14 @@ import fs from "node:fs"
 import http from "node:http"
 import os from "node:os"
 import path from "node:path"
+import { pipeline } from "node:stream/promises"
 import { Readable } from "node:stream"
 import { fileURLToPath } from "node:url"
 import { CodexAeonPlugin } from "./index.mjs"
+import { AeonChildSessionManager } from "./lib/aeon/session.mjs"
 import { listLiveModels } from "./lib/aeon-client.mjs"
 import { parseCodexAuthText, resolveUpstreamCredential } from "./lib/auth.mjs"
-import { PROVIDER_ID } from "./lib/constants.mjs"
+import { GATEWAY_REQUEST, PROVIDER_ID } from "./lib/constants.mjs"
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const UI_DIR = path.join(HERE, "ui")
@@ -22,6 +24,12 @@ const LOGIN_RATE_LIMIT = { windowMs: 60_000, max: 20 }
 const API_RATE_LIMIT = { windowMs: 60_000, max: 300 }
 const MAX_RECENT_STATS = 100
 const MAX_ERROR_LOGS = 100
+const ACCOUNT_COOLDOWN_MS = { 401: 300_000, 429: 60_000, 502: 30_000, 503: 30_000, 504: 30_000 }
+const VISIBLE_OUTPUT = Symbol.for("codex-aeon.visibleOutput")
+const SESSION_COUNTERS = [
+  "hotAttachHits", "convHotAttachHits", "standbyHits", "standbyHotAttachHits", "convReuseHits",
+  "overflowRecoveries", "ttftTotalMs", "ttftSamples",
+]
 
 const CSP_POLICY = [
   "default-src 'none'",
@@ -132,7 +140,8 @@ function emptyGlobalStats() {
     reasoningOutputTokens: 0,
     totalTokens: 0,
     totalLatencyMs: 0,
-    byModel: {},
+    failoverCount: 0,
+    byModel: Object.create(null),
     recent: [],
     errorLogs: [],
   }
@@ -391,6 +400,7 @@ export class GatewayStateStore {
       accounts: [],
       stats: emptyGlobalStats(),
       options: {
+        ultrafast_mode: parseBoolEnv("GATEWAY_ULTRAFAST_MODE", false),
         fast_mode: parseBoolEnv("GATEWAY_FAST_MODE", false),
         ultra_effort: parseBoolEnv("GATEWAY_ULTRA_EFFORT", false),
         reasoning_summary: parseBoolEnv("GATEWAY_REASONING_SUMMARY", true),
@@ -439,7 +449,8 @@ export class GatewayStateStore {
           reasoningOutputTokens: Number(rawStats.reasoningOutputTokens || 0) || 0,
           totalTokens: Number(rawStats.totalTokens || 0) || 0,
           totalLatencyMs: Number(rawStats.totalLatencyMs || 0) || 0,
-          byModel: rawStats.byModel && typeof rawStats.byModel === "object" ? rawStats.byModel : {},
+          failoverCount: Number(rawStats.failoverCount) || 0,
+          byModel: Object.assign(Object.create(null), rawStats.byModel),
           recent: Array.isArray(rawStats.recent) ? rawStats.recent.slice(-MAX_RECENT_STATS) : [],
           errorLogs: Array.isArray(rawStats.errorLogs) ? rawStats.errorLogs.slice(-MAX_ERROR_LOGS) : [],
         }
@@ -453,6 +464,8 @@ export class GatewayStateStore {
           accounts,
           stats,
           options: {
+            ultrafast_mode:
+              typeof opts.ultrafast_mode === "boolean" ? opts.ultrafast_mode : defaults.options.ultrafast_mode,
             fast_mode: typeof opts.fast_mode === "boolean" ? opts.fast_mode : defaults.options.fast_mode,
             ultra_effort: typeof opts.ultra_effort === "boolean" ? opts.ultra_effort : defaults.options.ultra_effort,
             reasoning_summary:
@@ -639,7 +652,7 @@ export class GatewayStateStore {
 
   updateOptions(patch) {
     if (!patch || typeof patch !== "object") return { ...this.state.options }
-    for (const key of ["fast_mode", "ultra_effort", "reasoning_summary", "warm_thread_pool"]) {
+    for (const key of ["ultrafast_mode", "fast_mode", "ultra_effort", "reasoning_summary", "warm_thread_pool"]) {
       if (typeof patch[key] === "boolean") {
         this.state.options[key] = patch[key]
       }
@@ -648,7 +661,7 @@ export class GatewayStateStore {
     return { ...this.state.options }
   }
 
-  recordErrorLog({
+  _appendErrorLog({
     accountId = "",
     accountLabel = "",
     keySource = "admin",
@@ -660,11 +673,14 @@ export class GatewayStateStore {
     errorType = "",
     errorCode = "",
     message = "",
+    failoverTo = null,
+    requestId,
   }) {
     const gs = this.state.stats
     if (!Array.isArray(gs.errorLogs)) gs.errorLogs = []
     const entry = {
       id: crypto.randomUUID(),
+      requestId,
       at: new Date().toISOString(),
       accountId: accountId || "",
       accountLabel: accountLabel || (keySource === "local-fallback" ? "local(~/.codex)" : "default"),
@@ -677,11 +693,17 @@ export class GatewayStateStore {
       errorType: String(errorType || ""),
       errorCode: String(errorCode || ""),
       message: sanitizeErrorMessage(message || `HTTP ${status}`),
+      ...(failoverTo ? { failoverToAccountId: failoverTo.id, failoverToAccountLabel: failoverTo.label } : {}),
     }
     gs.errorLogs.push(entry)
     if (gs.errorLogs.length > MAX_ERROR_LOGS) {
       gs.errorLogs = gs.errorLogs.slice(-MAX_ERROR_LOGS)
     }
+    return entry
+  }
+
+  recordErrorLog(details) {
+    const entry = this._appendErrorLog(details)
     this._save()
     return entry
   }
@@ -695,92 +717,89 @@ export class GatewayStateStore {
     model = "",
     status = 200,
     latencyMs = 0,
+    attemptLatencyMs = latencyMs,
+    failoverTo = null,
+    failoverCount = 0,
+    requestId,
     usage = null,
     error = "",
     errorType = "",
     errorCode = "",
   }) {
     const ok = status >= 200 && status < 400 && !error
+    const isInference = reqPath !== "/v1/models"
+    if (!isInference && ok) return
     const u = normalizeUsageNumbers(usage)
     const gs = this.state.stats
-    if (!Array.isArray(gs.errorLogs)) gs.errorLogs = []
-    gs.totalRequests += 1
-    if (ok) gs.successRequests += 1
-    else gs.errorRequests += 1
-    gs.inputTokens += u.inputTokens
-    gs.cachedInputTokens += u.cachedInputTokens
-    gs.outputTokens += u.outputTokens
-    gs.reasoningOutputTokens += u.reasoningOutputTokens
-    gs.totalTokens += u.totalTokens
-    gs.totalLatencyMs += Math.max(0, Number(latencyMs || 0) || 0)
-
     const modelKey = String(model || "unknown").trim() || "unknown"
-    if (!gs.byModel[modelKey]) {
-      gs.byModel[modelKey] = {
-        requests: 0,
-        success: 0,
-        error: 0,
-        inputTokens: 0,
-        cachedInputTokens: 0,
-        outputTokens: 0,
-        reasoningOutputTokens: 0,
-        totalTokens: 0,
-      }
-    }
-    const ms = gs.byModel[modelKey]
-    ms.requests += 1
-    if (ok) ms.success += 1
-    else ms.error += 1
-    ms.inputTokens += u.inputTokens
-    ms.cachedInputTokens += u.cachedInputTokens
-    ms.outputTokens += u.outputTokens
-    ms.reasoningOutputTokens += u.reasoningOutputTokens
-    ms.totalTokens += u.totalTokens
-
     const cleanErr = sanitizeErrorMessage(error)
     const nowIso = new Date().toISOString()
-    gs.recent.push({
-      at: nowIso,
-      accountId: accountId || "",
-      accountLabel: accountLabel || (keySource === "local-fallback" ? "local(~/.codex)" : "default"),
-      keySource,
-      path: reqPath,
-      model: modelKey,
-      status,
-      latencyMs: Math.round(Math.max(0, Number(latencyMs || 0) || 0)),
-      inputTokens: u.inputTokens,
-      cachedInputTokens: u.cachedInputTokens,
-      outputTokens: u.outputTokens,
-      reasoningOutputTokens: u.reasoningOutputTokens,
-      totalTokens: u.totalTokens,
-      ...(cleanErr ? { error: cleanErr.slice(0, 160) } : {}),
-    })
-    if (gs.recent.length > MAX_RECENT_STATS) {
-      gs.recent = gs.recent.slice(-MAX_RECENT_STATS)
-    }
+    if (failoverTo) gs.failoverCount += 1
+    // A client request has one final outcome, even when multiple accounts were attempted.
+    if (isInference && !failoverTo) {
+      gs.totalRequests += 1
+      if (ok) gs.successRequests += 1
+      else gs.errorRequests += 1
+      gs.inputTokens += u.inputTokens
+      gs.cachedInputTokens += u.cachedInputTokens
+      gs.outputTokens += u.outputTokens
+      gs.reasoningOutputTokens += u.reasoningOutputTokens
+      gs.totalTokens += u.totalTokens
+      gs.totalLatencyMs += Math.max(0, Number(latencyMs || 0) || 0)
 
-    if (!ok) {
-      gs.errorLogs.push({
-        id: crypto.randomUUID(),
+      if (!gs.byModel[modelKey]) {
+        gs.byModel[modelKey] = {
+          requests: 0,
+          success: 0,
+          error: 0,
+          inputTokens: 0,
+          cachedInputTokens: 0,
+          outputTokens: 0,
+          reasoningOutputTokens: 0,
+          totalTokens: 0,
+        }
+      }
+      const ms = gs.byModel[modelKey]
+      ms.requests += 1
+      if (ok) ms.success += 1
+      else ms.error += 1
+      ms.inputTokens += u.inputTokens
+      ms.cachedInputTokens += u.cachedInputTokens
+      ms.outputTokens += u.outputTokens
+      ms.reasoningOutputTokens += u.reasoningOutputTokens
+      ms.totalTokens += u.totalTokens
+
+      gs.recent.push({
+        requestId,
         at: nowIso,
         accountId: accountId || "",
         accountLabel: accountLabel || (keySource === "local-fallback" ? "local(~/.codex)" : "default"),
         keySource,
-        method: String(method || "POST").toUpperCase(),
-        path: String(reqPath || ""),
+        path: reqPath,
         model: modelKey,
-        status: Number(status || 500) || 500,
+        status,
         latencyMs: Math.round(Math.max(0, Number(latencyMs || 0) || 0)),
-        errorType: String(errorType || ""),
-        errorCode: String(errorCode || ""),
-        message: cleanErr || `HTTP ${status}`,
+        inputTokens: u.inputTokens,
+        cachedInputTokens: u.cachedInputTokens,
+        outputTokens: u.outputTokens,
+        reasoningOutputTokens: u.reasoningOutputTokens,
+        totalTokens: u.totalTokens,
+        failoverCount,
+        ...(cleanErr ? { error: cleanErr.slice(0, 160) } : {}),
       })
-      if (gs.errorLogs.length > MAX_ERROR_LOGS) {
-        gs.errorLogs = gs.errorLogs.slice(-MAX_ERROR_LOGS)
+      if (gs.recent.length > MAX_RECENT_STATS) {
+        gs.recent = gs.recent.slice(-MAX_RECENT_STATS)
       }
     }
 
-    if (accountId) {
+    if (!ok) {
+      this._appendErrorLog({
+        requestId, accountId, accountLabel, keySource, method, path: reqPath, model: modelKey,
+        status, latencyMs: attemptLatencyMs, errorType, errorCode, message: cleanErr, failoverTo,
+      })
+    }
+
+    if (accountId && isInference) {
       const acct = this.getAccountById(accountId)
       if (acct) {
         const as = acct.stats
@@ -792,7 +811,7 @@ export class GatewayStateStore {
         as.outputTokens += u.outputTokens
         as.reasoningOutputTokens += u.reasoningOutputTokens
         as.totalTokens += u.totalTokens
-        as.totalLatencyMs += Math.max(0, Number(latencyMs || 0) || 0)
+        as.totalLatencyMs += Math.max(0, Number(attemptLatencyMs || 0) || 0)
         as.lastUsedAt = nowIso
         as.lastModel = modelKey
         if (!ok && cleanErr) as.lastError = cleanErr.slice(0, 160)
@@ -819,6 +838,12 @@ export class GatewayStateStore {
   }
 }
 
+function errorStatus(err) {
+  const status = err?.httpStatus ?? err?.statusCode ?? err?.status
+  if (Number.isInteger(status) && status >= 400 && status < 600) return status
+  return err?.signIn === "expired" ? 401 : 500
+}
+
 function sendJson(res, status, payload, extraHeaders = {}) {
   if (res.headersSent || res.writableEnded) return
   const body = JSON.stringify(payload)
@@ -842,35 +867,38 @@ function sendAsset(res, asset) {
   res.end(content)
 }
 
-function readRequestBody(req, maxBytes = MAX_BODY_BYTES) {
+function readRequestBody(req, maxBytes = MAX_BODY_BYTES, timeoutMs = 60_000) {
   return new Promise((resolve, reject) => {
     const chunks = []
     let total = 0
-    let settled = false
-    const finish = (fn, value) => {
-      if (settled) return
-      settled = true
-      fn(value)
+    const finish = (error) => {
+      clearTimeout(timer)
+      req.off("data", onData)
+      req.off("end", onEnd)
+      req.off("error", finish)
+      req.off("aborted", onAbort)
+      if (error) {
+        chunks.length = 0
+        req.resume()
+        reject(error)
+      } else resolve(Buffer.concat(chunks, total))
     }
-
-    req.on("data", (chunk) => {
+    const tooLarge = () => finish(Object.assign(new Error("Request body too large"), { statusCode: 413 }))
+    const onData = (chunk) => {
       total += chunk.length
-      if (total > maxBytes) {
-        const err = new Error(`Request body exceeded ${maxBytes} bytes`)
-        err.statusCode = 413
-        finish(reject, err)
-        req.destroy()
-        return
-      }
+      if (total > maxBytes) return tooLarge()
       chunks.push(chunk)
-    })
-    req.on("end", () => finish(resolve, Buffer.concat(chunks)))
-    req.on("error", (err) => finish(reject, err))
-    req.on("aborted", () => {
-      const err = new Error("Request aborted")
-      err.statusCode = 499
-      finish(reject, err)
-    })
+    }
+    const onEnd = () => finish()
+    const onAbort = () => finish(Object.assign(new Error("Request aborted"), { statusCode: 499 }))
+    const timer = setTimeout(() => finish(Object.assign(new Error("Request body timed out"), { statusCode: 408 })), timeoutMs)
+    timer.unref?.()
+    if (Number(req.headers["content-length"]) > maxBytes) return tooLarge()
+    if (req.aborted || req.destroyed) return onAbort()
+    req.on("data", onData)
+    req.once("end", onEnd)
+    req.once("error", finish)
+    req.once("aborted", onAbort)
   })
 }
 
@@ -907,7 +935,7 @@ function mergeUsageSnapshot(target, candidate) {
   }
 }
 
-async function pipeWebResponse(webRes, nodeRes, { onFinish } = {}) {
+async function pipeWebResponse(webRes, nodeRes, { onFinish, signal } = {}) {
   const outHeaders = { ...SECURITY_HEADERS }
   webRes.headers.forEach((value, key) => {
     const lower = key.toLowerCase()
@@ -915,6 +943,7 @@ async function pipeWebResponse(webRes, nodeRes, { onFinish } = {}) {
     outHeaders[key] = value
   })
   nodeRes.writeHead(webRes.status, outHeaders)
+  nodeRes.flushHeaders()
 
   if (!webRes.body) {
     nodeRes.end()
@@ -932,9 +961,15 @@ async function pipeWebResponse(webRes, nodeRes, { onFinish } = {}) {
   const isSse = ct.includes("text/event-stream")
   const isJson = ct.includes("application/json")
   let sseTail = ""
+  let skippingLine = false
   const jsonChunks = []
   let jsonBytes = 0
   let capturedUsage = null
+  let estimatedUsage = false
+  const captureUsage = (payload) => {
+    if (payload?.metadata?.usage_estimated) estimatedUsage = true
+    if (payload?.usage) capturedUsage = mergeUsageSnapshot(capturedUsage, payload.usage)
+  }
   let capturedError = ""
   let capturedErrorType = ""
   let capturedErrorCode = ""
@@ -946,7 +981,7 @@ async function pipeWebResponse(webRes, nodeRes, { onFinish } = {}) {
     if (isJson && jsonChunks.length > 0) {
       try {
         const parsed = JSON.parse(Buffer.concat(jsonChunks).toString("utf8"))
-        if (parsed?.usage) capturedUsage = mergeUsageSnapshot(capturedUsage, parsed.usage)
+        captureUsage(parsed)
         if (!webRes.ok && parsed?.error) {
           if (parsed.error.message) capturedError = String(parsed.error.message)
           if (parsed.error.type) capturedErrorType = String(parsed.error.type)
@@ -957,7 +992,7 @@ async function pipeWebResponse(webRes, nodeRes, { onFinish } = {}) {
     if (!webRes.ok && !capturedError) capturedError = `HTTP ${webRes.status}`
     onFinish?.({
       status: webRes.status,
-      usage: capturedUsage,
+      usage: estimatedUsage ? null : capturedUsage,
       error: capturedError,
       errorType: capturedErrorType,
       errorCode: capturedErrorCode,
@@ -970,9 +1005,9 @@ async function pipeWebResponse(webRes, nodeRes, { onFinish } = {}) {
     if (!payload || payload === "[DONE]" || (!payload.includes("usage") && !payload.includes('"error"'))) return
     try {
       const obj = JSON.parse(payload)
-      if (obj?.usage) capturedUsage = mergeUsageSnapshot(capturedUsage, obj.usage)
-      if (obj?.response?.usage) capturedUsage = mergeUsageSnapshot(capturedUsage, obj.response.usage)
-      if (obj?.message?.usage) capturedUsage = mergeUsageSnapshot(capturedUsage, obj.message.usage)
+      captureUsage(obj)
+      captureUsage(obj?.response)
+      captureUsage(obj?.message)
       if (obj?.type === "error" || obj?.error) {
         const errObj = obj?.error && typeof obj.error === "object" ? obj.error : obj
         if (errObj?.message) capturedError = String(errObj.message)
@@ -991,30 +1026,26 @@ async function pipeWebResponse(webRes, nodeRes, { onFinish } = {}) {
       while ((nl = sseTail.indexOf("\n")) !== -1) {
         const line = sseTail.slice(0, nl).trim()
         sseTail = sseTail.slice(nl + 1)
-        processSseLine(line)
+        if (!skippingLine) processSseLine(line)
+        skippingLine = false
+      }
+      if (skippingLine || sseTail.length > 1024 * 1024) {
+        sseTail = ""
+        skippingLine = true
       }
     } else if (isJson && jsonBytes < 1024 * 1024) {
-      jsonChunks.push(buf)
+      jsonChunks.push(buf.subarray(0, 1024 * 1024 - jsonBytes))
       jsonBytes += buf.length
     }
   })
-  readable.on("end", () => {
-    if (isSse && sseTail.trim()) {
-      processSseLine(sseTail.trim())
-      sseTail = ""
-    }
+  try {
+    await pipeline(readable, nodeRes, { signal })
+    if (isSse && !skippingLine && sseTail.trim()) processSseLine(sseTail.trim())
+  } catch (err) {
+    capturedError ||= err?.message || "Response stream closed"
+  } finally {
     emitFinish()
-  })
-  readable.on("error", (err) => {
-    capturedError = capturedError || err?.message || "Upstream stream error"
-    emitFinish()
-    if (!nodeRes.writableEnded) nodeRes.end()
-  })
-  nodeRes.on("close", () => {
-    readable.destroy()
-    emitFinish()
-  })
-  readable.pipe(nodeRes)
+  }
 }
 
 function summarizeAccount(acct, defaultAccountId) {
@@ -1050,10 +1081,20 @@ export async function createGatewayServer({
   statePath,
   apiKey = process.env.GATEWAY_API_KEY || "",
   pluginFactory = CodexAeonPlugin,
+  allowLocalFallback = true,
+  bodyTimeoutMs = 60_000,
+  upstreamTimeoutMs = 5 * 60_000,
   fetchImpl = fetch,
 } = {}) {
   const store = new GatewayStateStore(statePath, { apiKeyOverride: apiKey })
   const sessions = new SessionManager()
+  const sessionManager = new AeonChildSessionManager()
+  const defaultResponseHistory = new Map()
+  const accountHealth = new WeakMap()
+  const getCooldown = (account) => {
+    const health = accountHealth.get(account)
+    return health?.until > Date.now() ? health : null
+  }
   const loginLimiter = new SlidingWindowRateLimiter(LOGIN_RATE_LIMIT)
   const apiLimiter = new SlidingWindowRateLimiter(API_RATE_LIMIT)
   const recentDebug = []
@@ -1079,7 +1120,7 @@ export async function createGatewayServer({
         },
       },
     },
-    magpie,
+    magpie, allowLocalFallback, fetchImpl, sessionManager,
   })
 
   // Isolated per-account plugin & loader cache so token refreshes and credentials never leak across accounts.
@@ -1087,32 +1128,36 @@ export async function createGatewayServer({
   const getAccountLoader = async (account) => {
     const acctId = account.id
     if (!store.getAccountAuth(acctId)) return null
-    let ctx = accountContexts.get(acctId)
-    if (!ctx) {
-      const acctPlugin = await pluginFactory({
-        client: {
-          auth: {
+    let context = accountContexts.get(acctId)
+    if (!context) {
+      // Gateway entries have distinct caller keys, even when two entries import
+      // the same upstream account. Share counters only across these instances.
+      context = { sessions: new AeonChildSessionManager({ metrics: sessionManager.metrics }) }
+      accountContexts.set(acctId, context)
+      context.loader = (async () => {
+        const plugin = await pluginFactory({
+          magpie, allowLocalFallback: false, fetchImpl, sessionManager: context.sessions,
+          client: { auth: {
             async set({ path: p, body }) {
-              if (p?.id === PROVIDER_ID && body && typeof body === "object") {
+              if (accountContexts.get(acctId) === context && p?.id === PROVIDER_ID && body) {
                 store.setAccountAuth(acctId, body)
               }
             },
-          },
-        },
-        magpie,
-      })
-      ctx = { plugin: acctPlugin, loader: null }
-      accountContexts.set(acctId, ctx)
+          } },
+        })
+        return plugin.auth.loader(async () => store.getAccountAuth(acctId))
+      })()
     }
-    if (ctx.loader && typeof ctx.loader.fetch === "function") {
-      return ctx.loader
+    let loader
+    try {
+      loader = await context.loader
+      return typeof loader?.fetch === "function" ? loader : null
+    } finally {
+      if (typeof loader?.fetch !== "function" && accountContexts.get(acctId) === context) {
+        context.sessions.destroy()
+        accountContexts.delete(acctId)
+      }
     }
-    const loaded = await ctx.plugin.auth.loader(async () => store.getAccountAuth(acctId))
-    if (loaded && typeof loaded.fetch === "function") {
-      ctx.loader = loaded
-      return ctx.loader
-    }
-    return null
   }
 
   let fallbackLoader = null
@@ -1128,8 +1173,23 @@ export async function createGatewayServer({
     return null
   }
 
+  async function fetchFromAccount(account, url, init) {
+    const loader = account ? await getAccountLoader(account) : await getFallbackLoader()
+    init.signal.throwIfAborted()
+    if (account && (!account.enabled || store.getAccountById(account.id) !== account)) {
+      return Response.json({ error: { type: "permission_error", message: "Account is no longer enabled" } }, { status: 403 })
+    }
+    if (!loader) {
+      const message = "Upstream Codex credentials are not configured. Import credentials via Web UI or POST /admin/accounts/import."
+      return Response.json({ error: { type: "service_unavailable_error", code: "credentials_missing", message } }, { status: 503 })
+    }
+    return loader.fetch(url, init)
+  }
+
   const invalidateAccountCache = (accountId) => {
-    if (accountId) accountContexts.delete(accountId)
+    accountContexts.get(accountId)?.sessions.destroy()
+    accountContexts.delete(accountId)
+    accountHealth.delete(store.getAccountById(accountId))
     fallbackLoader = null
   }
 
@@ -1163,7 +1223,10 @@ export async function createGatewayServer({
   }
 
   const server = http.createServer(async (req, res) => {
-    const urlObj = new URL(req.url || "/", "http://127.0.0.1")
+    let urlObj
+    try { urlObj = new URL(req.url || "/", "http://127.0.0.1") } catch {
+      return sendJson(res, 400, { error: { message: "Invalid request URL", type: "invalid_request_error" } })
+    }
     const pathname = urlObj.pathname
     const method = (req.method || "GET").toUpperCase()
     const clientIp = getClientIp(req)
@@ -1176,7 +1239,16 @@ export async function createGatewayServer({
     const onClose = () => {
       if (!res.writableEnded) reqAbort.abort()
     }
+    // Bun 1.3 clears the native socket abort callback when IncomingMessage
+    // auto-destroys after the upload. Keep it alive through the response.
+    const keepRequest = typeof Bun !== "undefined" && req._readableState?.autoDestroy
+    if (keepRequest) req._readableState.autoDestroy = false
+    const socket = req.socket
+    socket.once("close", onClose)
     res.on("close", onClose)
+    req.once("aborted", onClose)
+    let routeInfo = {}
+    const readBody = (limit) => readRequestBody(req, limit, bodyTimeoutMs)
 
     try {
       if (method === "GET" && Object.prototype.hasOwnProperty.call(UI_ASSETS, pathname)) {
@@ -1186,7 +1258,7 @@ export async function createGatewayServer({
       if (method === "GET" && pathname === "/health") {
         const defAcct = store.getDefaultAccount()
         const resolved = await resolveUpstreamCredential(defAcct?.auth || null, {
-          allowLocalFallback: store.listAccounts().length === 0,
+          allowLocalFallback: allowLocalFallback && store.listAccounts().length === 0,
           fetchImpl,
           signal: reqAbort.signal,
         }).catch(() => null)
@@ -1217,7 +1289,7 @@ export async function createGatewayServer({
             { "Retry-After": String(rate.retryAfterSec) },
           )
         }
-        const raw = await readRequestBody(req, 16 * 1024)
+        const raw = await readBody(16 * 1024)
         let body
         try {
           body = raw.length ? JSON.parse(raw.toString("utf8")) : {}
@@ -1273,18 +1345,17 @@ export async function createGatewayServer({
       }
 
       // Per-account caller keys are strictly scoped to inference (/v1/*) endpoints only.
-      if (pathname.startsWith("/admin/")) {
-        if (authCheck.mode === "account") {
-          return sendJson(res, 403, {
-            error: { message: "Forbidden: admin privileges required", type: "permission_error" },
-          })
-        }
+      const isStatsPath = pathname === "/admin/stats" || pathname === "/api/stats"
+      if ((isStatsPath || pathname.startsWith("/admin/")) && authCheck.mode === "account") {
+        return sendJson(res, 403, {
+          error: { message: "Forbidden: admin privileges required", type: "permission_error" },
+        })
       }
 
       if (method === "GET" && pathname === "/admin/status") {
         const defAcct = store.getDefaultAccount()
         const resolved = await resolveUpstreamCredential(defAcct?.auth || null, {
-          allowLocalFallback: store.listAccounts().length === 0,
+          allowLocalFallback: allowLocalFallback && store.listAccounts().length === 0,
           fetchImpl,
           signal: reqAbort.signal,
         }).catch(() => null)
@@ -1308,7 +1379,9 @@ export async function createGatewayServer({
       }
 
       if (method === "GET" && pathname === "/admin/accounts") {
-        const list = store.listAccounts().map((a) => summarizeAccount(a, store.state.defaultAccountId))
+        const list = store.listAccounts().map((a) => ({
+          ...summarizeAccount(a, store.state.defaultAccountId), cooldown: getCooldown(a),
+        }))
         return sendJson(res, 200, {
           ok: true,
           defaultAccountId: store.state.defaultAccountId,
@@ -1317,7 +1390,7 @@ export async function createGatewayServer({
       }
 
       if (method === "POST" && pathname === "/admin/accounts/reveal-key") {
-        const raw = await readRequestBody(req, 16 * 1024)
+        const raw = await readBody(16 * 1024)
         let body
         try {
           body = raw.length ? JSON.parse(raw.toString("utf8")) : {}
@@ -1336,7 +1409,7 @@ export async function createGatewayServer({
       }
 
       if (method === "POST" && pathname === "/admin/accounts/update") {
-        const raw = await readRequestBody(req, 32 * 1024)
+        const raw = await readBody(32 * 1024)
         let body
         try {
           body = raw.length ? JSON.parse(raw.toString("utf8")) : {}
@@ -1358,7 +1431,7 @@ export async function createGatewayServer({
       }
 
       if (method === "POST" && pathname === "/admin/accounts/rotate-key") {
-        const raw = await readRequestBody(req, 16 * 1024)
+        const raw = await readBody(16 * 1024)
         let body
         try {
           body = raw.length ? JSON.parse(raw.toString("utf8")) : {}
@@ -1378,7 +1451,7 @@ export async function createGatewayServer({
       }
 
       if (method === "POST" && pathname === "/admin/accounts/delete") {
-        const raw = await readRequestBody(req, 16 * 1024)
+        const raw = await readBody(16 * 1024)
         let body
         try {
           body = raw.length ? JSON.parse(raw.toString("utf8")) : {}
@@ -1411,19 +1484,25 @@ export async function createGatewayServer({
         })
       }
 
-      if (method === "GET" && pathname === "/admin/stats") {
+      if (method === "GET" && isStatsPath) {
+        const metrics = Object.fromEntries(SESSION_COUNTERS.map((k) => [k, sessionManager.metrics?.[k] || 0]))
+        const { cachedInputTokens, inputTokens } = store.state.stats
         const accounts = store.listAccounts().map((a) => ({
           id: a.id,
           label: a.label,
           enabled: a.enabled,
           isDefault: a.id === store.state.defaultAccountId,
           callerKeyMasked: maskSecret(a.callerKey),
+          cooldown: getCooldown(a),
           stats: { ...a.stats },
         }))
         return sendJson(res, 200, {
           ok: true,
           stats: {
             ...store.state.stats,
+            ...metrics,
+            avgTtftMs: metrics.ttftSamples ? metrics.ttftTotalMs / metrics.ttftSamples : 0,
+            cacheHitRate: inputTokens ? cachedInputTokens / inputTokens : 0,
             recent: [...store.state.stats.recent].reverse(),
             errorLogs: [...(store.state.stats.errorLogs || [])].reverse(),
           },
@@ -1433,6 +1512,7 @@ export async function createGatewayServer({
 
       if (method === "POST" && pathname === "/admin/stats/reset") {
         store.resetStats()
+        for (const key of SESSION_COUNTERS) sessionManager.metrics[key] = 0
         return sendJson(res, 200, { ok: true })
       }
 
@@ -1456,7 +1536,7 @@ export async function createGatewayServer({
       }
 
       if (method === "POST" && pathname === "/admin/options") {
-        const raw = await readRequestBody(req, 64 * 1024)
+        const raw = await readBody(64 * 1024)
         let body
         try {
           body = raw.length ? JSON.parse(raw.toString("utf8")) : {}
@@ -1468,7 +1548,7 @@ export async function createGatewayServer({
       }
 
       if (method === "POST" && (pathname === "/admin/auth/import" || pathname === "/admin/accounts/import")) {
-        const raw = await readRequestBody(req, 1024 * 1024)
+        const raw = await readBody(1024 * 1024)
         let body
         try {
           body = raw.length ? JSON.parse(raw.toString("utf8")) : {}
@@ -1587,96 +1667,44 @@ export async function createGatewayServer({
         return sendJson(res, 405, { error: { message: "Method not allowed", type: "invalid_request_error" } })
       }
 
-      // Resolve target upstream account strictly by caller key or admin override.
-      let routedAccount = null
-      let keySource = "admin"
-      if (authCheck.mode === "account") {
+      const explicitId = String(req.headers["x-account-id"] || "").trim()
+      const pinnedByKey = authCheck.mode === "account"
+      const defaultRoute = !pinnedByKey && !explicitId
+      let routedAccount, keySource
+      if (pinnedByKey) {
         routedAccount = authCheck.account
         keySource = "account-key"
-        if (!routedAccount.enabled) {
-          store.recordErrorLog({
-            accountId: routedAccount.id,
-            accountLabel: routedAccount.label,
-            keySource,
-            method,
-            path: targetPath,
-            status: 403,
-            errorType: "permission_error",
-            errorCode: "account_disabled",
-            message: "This API key's account has been disabled.",
-          })
-          return sendJson(res, 403, {
-            error: { message: "This API key's account has been disabled.", type: "permission_error" },
-          })
-        }
       } else {
-        const explicitAcctId = String(req.headers["x-account-id"] || "").trim()
-        if (explicitAcctId) {
-          routedAccount = store.getAccountById(explicitAcctId)
-          if (!routedAccount) {
-            return sendJson(res, 404, { error: { message: "Requested account not found", type: "not_found_error" } })
-          }
-          if (!routedAccount.enabled) {
-            store.recordErrorLog({
-              accountId: routedAccount.id,
-              accountLabel: routedAccount.label,
-              keySource: authCheck.mode === "session" ? "ui-session" : "admin-select",
-              method,
-              path: targetPath,
-              status: 403,
-              errorType: "permission_error",
-              errorCode: "account_disabled",
-              message: "Requested account is disabled",
-            })
-            return sendJson(res, 403, { error: { message: "Requested account is disabled", type: "permission_error" } })
-          }
-          keySource = authCheck.mode === "session" ? "ui-session" : "admin-select"
-        } else {
-          routedAccount = store.getDefaultAccount()
-          keySource = authCheck.mode === "session" ? "ui-session" : "admin-default"
-        }
+        routedAccount = explicitId ? store.getAccountById(explicitId) : store.getDefaultAccount()
+        keySource = explicitId ? "admin-select" : "admin-default"
+        if (authCheck.mode === "session") keySource = "ui-session"
       }
-
-      let loader = null
-      if (routedAccount) {
-        loader = await getAccountLoader(routedAccount)
-      } else if (authCheck.mode !== "account" && store.listAccounts().length === 0) {
-        loader = await getFallbackLoader()
-        if (loader) keySource = "local-fallback"
+      routeInfo = { accountId: routedAccount?.id || "", accountLabel: routedAccount?.label || "", keySource }
+      if (!routedAccount && explicitId) {
+        return sendJson(res, 404, { error: { message: "Requested account not found", type: "not_found_error" } })
       }
-
-      if (!loader) {
-        const msg = "Upstream Codex credentials are not configured. Import credentials via Web UI or POST /admin/accounts/import."
-        store.recordErrorLog({
-          accountId: routedAccount?.id || "",
-          accountLabel: routedAccount?.label || "",
-          keySource,
-          method,
-          path: targetPath,
-          status: 503,
-          errorType: "service_unavailable_error",
-          errorCode: "credentials_missing",
-          message: msg,
-        })
-        return sendJson(res, 503, {
-          error: {
-            message: msg,
-            type: "service_unavailable_error",
-          },
-        })
+      if (routedAccount && !routedAccount.enabled) {
+        const message = pinnedByKey ? "This API key's account has been disabled." : "Requested account is disabled"
+        store.recordErrorLog({ ...routeInfo, method, path: targetPath, status: 403, errorType: "permission_error", errorCode: "account_disabled", message })
+        return sendJson(res, 403, { error: { message, type: "permission_error" } })
       }
 
       const startedAt = Date.now()
-      const bodyBuf = method === "GET" ? Buffer.alloc(0) : await readRequestBody(req, MAX_BODY_BYTES)
+      const startTime = performance.now()
+      const bodyBuf = method === "GET" ? Buffer.alloc(0) : await readBody(MAX_BODY_BYTES)
       let reqModel = ""
+      let previousResponseId
       if (method === "POST" && bodyBuf.length > 0) {
         try {
           const parsedBody = JSON.parse(bodyBuf.toString("utf8"))
           reqModel = String(parsedBody?.model || "")
+          if (defaultRoute && targetPath === "/v1/responses") previousResponseId = parsedBody?.previous_response_id
           const parsedMeta = summarizeIncomingPayload(targetPath, parsedBody)
           pushDebug(parsedMeta)
           console.log(`[gateway-meta] ${parsedMeta.path} model=${parsedMeta.model} tools=${parsedMeta.toolCount} names=${parsedMeta.tools.map((t) => t.name || t.type).join(",")}`)
-        } catch {}
+        } catch {
+          return sendJson(res, 400, { error: { message: "Invalid JSON request body", type: "invalid_request_error" } })
+        }
       }
 
       const forwardHeaders = new Headers()
@@ -1688,53 +1716,122 @@ export async function createGatewayServer({
       }
 
       const targetUrl = `${VIRTUAL_ORIGIN}${targetPath}${urlObj.search}`
-      const webRes = await loader.fetch(targetUrl, {
-        method,
-        headers: forwardHeaders,
-        body: method === "GET" ? undefined : bodyBuf,
-        signal: reqAbort.signal,
-      })
+      const init = { method, headers: forwardHeaders, body: method === "GET" ? undefined : bodyBuf, signal: reqAbort.signal }
+      const requestStats = { requestId: crypto.randomUUID(), method, path: targetPath, model: reqModel, keySource }
+      // The account list can change while reading an upload.
+      if (defaultRoute) routedAccount = store.getDefaultAccount()
+      const attempted = new Set()
+      const candidates = defaultRoute && routedAccount
+        ? [routedAccount, ...store.listAccounts().filter((a) => a !== routedAccount)]
+        : []
+      const nextHealthy = () => candidates.find((a) =>
+        !attempted.has(a.id) && a.enabled && store.getAccountById(a.id) === a && !getCooldown(a))
+      if (candidates.length) {
+        routedAccount = nextHealthy()
+        if (!routedAccount) {
+          const enabled = candidates.filter((a) => a.enabled)
+          if (!enabled.length) {
+            return sendJson(res, 403, { error: { message: "Default account is disabled", type: "permission_error" } })
+          }
+          const earliest = enabled.reduce((until, a) => Math.min(until, accountHealth.get(a).until), Infinity)
+          const retryAfter = Math.max(1, Math.ceil((earliest - Date.now()) / 1000))
+          const message = "All enabled upstream accounts are cooling down"
+          store.recordRequestStats({ ...requestStats, status: 503, error: message, errorCode: "accounts_cooling_down" })
+          return sendJson(res, 503, { error: { type: "service_unavailable_error", code: "accounts_cooling_down", message } },
+            { "Retry-After": String(retryAfter) })
+        }
+      }
 
-      const shouldRecordStats = targetPath !== "/v1/models"
-      await pipeWebResponse(webRes, res, {
-        onFinish: ({ status, usage, error, errorType, errorCode }) => {
-          const latencyMs = Date.now() - startedAt
-          if (shouldRecordStats) {
-            store.recordRequestStats({
-              accountId: routedAccount?.id || "",
-              accountLabel: routedAccount?.label || "",
-              keySource,
-              method,
-              path: targetPath,
-              model: reqModel,
-              status,
-              latencyMs,
-              usage,
-              error,
-              errorType,
-              errorCode,
-            })
-          } else if (status >= 400 || error) {
-            store.recordErrorLog({
-              accountId: routedAccount?.id || "",
-              accountLabel: routedAccount?.label || "",
-              keySource,
-              method,
-              path: targetPath,
-              model: reqModel,
-              status,
-              latencyMs,
-              errorType,
-              errorCode,
-              message: error || `HTTP ${status}`,
-            })
+      const upstreamTimer = setTimeout(() => reqAbort.abort(Object.assign(new Error("Upstream response timed out"), {
+        statusCode: 504,
+      })), upstreamTimeoutMs)
+      upstreamTimer.unref?.()
+      let webRes, attemptStartedAt, attemptError
+      let failoverCount = 0
+      // Raw translator usage also covers images, large JSON bodies and streams that omit usage on the wire.
+      let upstreamUsage
+      init[GATEWAY_REQUEST] = {
+        startTime,
+        // Only default-route Responses can carry their history across an account switch.
+        priorTurns: defaultResponseHistory.get(previousResponseId),
+        onComplete({ usage, responseId, replayTurns }) {
+          upstreamUsage = usage?.estimated ? null : usage
+          if (defaultRoute && responseId && replayTurns?.length) {
+            defaultResponseHistory.set(responseId, replayTurns)
+            if (defaultResponseHistory.size > sessionManager.maxChains) defaultResponseHistory.delete(defaultResponseHistory.keys().next().value)
           }
         },
+      }
+      try {
+        while (true) {
+          attemptStartedAt = Date.now()
+          attemptError = ""
+          upstreamUsage = undefined
+          routeInfo = {
+            accountId: routedAccount?.id || "", accountLabel: routedAccount?.label || "",
+            keySource: routedAccount ? keySource : "local-fallback",
+          }
+          // Invalidating the account on credential replacement detaches any in-flight health updates.
+          let health = accountHealth.get(routedAccount)
+          if (defaultRoute && routedAccount && !health) {
+            health = { status: 0, until: 0 }
+            accountHealth.set(routedAccount, health)
+          }
+          if (routedAccount) attempted.add(routedAccount.id)
+          try {
+            webRes = await fetchFromAccount(routedAccount, targetUrl, init)
+            if (reqAbort.signal.aborted) {
+              webRes.body?.cancel().catch(() => {})
+              reqAbort.signal.throwIfAborted()
+            }
+          } catch (err) {
+            const reason = reqAbort.signal.reason || err
+            if (reqAbort.signal.aborted && !reason.statusCode) throw reason
+            const status = errorStatus(reason)
+            attemptError = sanitizeErrorMessage(reason.message) || `HTTP ${status}`
+            webRes = Response.json({ error: {
+              message: status >= 500 ? "Gateway internal error" : attemptError,
+              type: status >= 500 ? "server_error" : "invalid_request_error",
+            } }, { status })
+          }
+
+          const cooldownMs = ACCOUNT_COOLDOWN_MS[webRes.status]
+          if (!defaultRoute || !routedAccount || !cooldownMs || webRes[VISIBLE_OUTPUT] || reqAbort.signal.aborted) break
+          const until = Date.now() + cooldownMs
+          // A late failure must not penalize newly imported credentials or shorten a longer cooldown.
+          if (until > health.until) {
+            health.status = webRes.status
+            health.until = until
+          }
+          const next = nextHealthy()
+          if (!next) break
+          // Drop the failed body before forwarding any headers. Its producer may still be streaming.
+          webRes.body?.cancel().catch(() => {})
+          store.recordRequestStats({
+            ...requestStats, ...routeInfo, failoverTo: next, status: webRes.status,
+            latencyMs: Date.now() - attemptStartedAt,
+            error: attemptError || `HTTP ${webRes.status} ${http.STATUS_CODES[webRes.status]}`,
+          })
+          failoverCount += 1
+          routedAccount = next
+        }
+      } finally {
+        clearTimeout(upstreamTimer)
+      }
+
+      await pipeWebResponse(webRes, res, {
+        signal: reqAbort.signal.aborted ? undefined : reqAbort.signal,
+        onFinish: (result) => store.recordRequestStats({
+          ...requestStats, ...routeInfo, ...result, error: attemptError || result.error,
+          usage: upstreamUsage === undefined ? result.usage : upstreamUsage,
+          latencyMs: Date.now() - startedAt, attemptLatencyMs: Date.now() - attemptStartedAt, failoverCount,
+        }),
       })
     } catch (err) {
       if (err?.statusCode === 413) {
         if (normalizeGatewayPath(pathname)) {
           store.recordErrorLog({
+            ...routeInfo,
             method,
             path: pathname,
             status: 413,
@@ -1743,16 +1840,17 @@ export async function createGatewayServer({
             message: "Request body too large",
           })
         }
-        return sendJson(res, 413, { error: { message: "Request body too large", type: "invalid_request_error" } })
+        return sendJson(res, 413, { error: { message: "Request body too large", type: "invalid_request_error" } }, { Connection: "close" })
       }
-      if (reqAbort.signal.aborted || err?.name === "AbortError") {
+      if (reqAbort.signal.aborted && !reqAbort.signal.reason?.statusCode) {
         if (!res.writableEnded) res.end()
         return
       }
-      console.error(`[gateway] ${method} ${pathname} error:`, err?.message || "Internal error")
-      const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 500
+      const status = errorStatus(reqAbort.signal.reason || err)
+      console.error(`[gateway] ${method} ${pathname} HTTP ${status}`)
       if (normalizeGatewayPath(pathname)) {
         store.recordErrorLog({
+          ...routeInfo,
           method,
           path: pathname,
           status,
@@ -1762,15 +1860,27 @@ export async function createGatewayServer({
       }
       return sendJson(res, status, {
         error: {
-          message: status >= 500 ? "Gateway internal error" : err?.message || "Request failed",
+          message: status >= 500 ? "Gateway internal error" : sanitizeErrorMessage(err?.message) || "Request failed",
           type: status >= 500 ? "server_error" : "invalid_request_error",
         },
       })
     } finally {
       res.off("close", onClose)
+      req.off("aborted", onClose)
+      socket.off("close", onClose)
+      if (keepRequest) {
+        req._readableState.autoDestroy = true
+        if (req.readableEnded) req.destroy()
+      }
     }
   })
 
+  server.once("close", () => {
+    sessionManager.destroy()
+    for (const context of accountContexts.values()) context.sessions.destroy()
+    accountContexts.clear()
+    defaultResponseHistory.clear()
+  })
   return { server, store, plugin: sharedPlugin }
 }
 

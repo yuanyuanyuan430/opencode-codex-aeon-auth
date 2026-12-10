@@ -291,6 +291,7 @@ async function setupPlugin(ctx, fn, live) {
   }
 
   const hooks = (await fn({ client, directory, worktree: directory, project: {}, serverUrl: undefined, $: undefined }, {})) ?? {}
+  if (hooks.dispose) live.cleanup.add(() => hooks.dispose())
   const cfg = { provider: {} }
   try {
     await hooks.config?.(cfg)
@@ -601,23 +602,29 @@ async function setupPlugin(ctx, fn, live) {
     } catch {
       return
     }
-    if (!w || typeof w.then !== "function") return
-    let timer
-    await Promise.race([
-      Promise.resolve(w).catch(() => {}),
-      new Promise((r) => {
-        timer = setTimeout(r, 60_000)
-        timer.unref?.()
-      }),
-    ])
-    clearTimeout(timer)
+    if (!live.on || !w || typeof w.then !== "function") return
+    let timer, stopWaiting
+    try {
+      await Promise.race([
+        Promise.resolve(w).catch(() => {}),
+        new Promise((resolve) => {
+          stopWaiting = () => { clearTimeout(timer); resolve() }
+          live.cleanup.add(stopWaiting)
+          timer = setTimeout(resolve, 60_000)
+          timer.unref?.()
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
+      live.cleanup.delete(stopWaiting)
+    }
     if (live.on) await refresh()
   }
   void refresh().then(warmed, () => {})
 }
 
 export async function setup(ctx, mod = v1) {
-  const live = { on: true }
+  const live = { on: true, cleanup: new Set() }
   for (const fn of pluginsOf(mod)) {
     try {
       await setupPlugin(ctx, fn, live)
@@ -628,6 +635,8 @@ export async function setup(ctx, mod = v1) {
   }
   return () => {
     live.on = false
+    for (const dispose of live.cleanup) dispose()
+    live.cleanup.clear()
   }
 }
 

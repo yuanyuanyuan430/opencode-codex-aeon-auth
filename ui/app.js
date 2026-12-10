@@ -4,6 +4,7 @@ let csrfToken = ""
 let activeTab = "file"
 let pendingFileText = ""
 let pendingConfirm = new Map()
+let statsTimer, statsPoll
 
 const $ = (id) => document.getElementById(id)
 
@@ -33,6 +34,29 @@ async function apiFetch(url, options = {}) {
   })
 }
 
+function stopStatsPolling() {
+  clearTimeout(statsTimer)
+  statsPoll?.abort()
+  statsPoll = null
+}
+
+function scheduleStatsRefresh() {
+  stopStatsPolling()
+  if (document.hidden || $("view-main").classList.contains("hidden")) return
+  const request = new AbortController()
+  statsPoll = request
+  statsTimer = setTimeout(async () => {
+    try {
+      await loadStats(request.signal)
+    } catch {
+      // Retry on the next refresh while the dashboard is visible.
+    } finally {
+      if (!request.signal.aborted) scheduleStatsRefresh()
+    }
+  }, 5000)
+  statsTimer.unref?.()
+}
+
 function setLoggedInView(loggedIn) {
   if (loggedIn) {
     $("view-login").classList.add("hidden")
@@ -44,6 +68,7 @@ function setLoggedInView(loggedIn) {
     $("btn-logout").classList.add("hidden")
     $("view-login").classList.remove("hidden")
   }
+  scheduleStatsRefresh()
 }
 
 function showRevealedKeyBanner(label, key) {
@@ -87,6 +112,7 @@ function renderStatus(data) {
     pill.className = "pill pill-warn"
   }
   const opts = data?.options || {}
+  $("opt-ultrafast-mode").checked = Boolean(opts.ultrafast_mode)
   $("opt-fast-mode").checked = Boolean(opts.fast_mode)
   $("opt-ultra-effort").checked = Boolean(opts.ultra_effort)
   $("opt-reasoning-summary").checked = opts.reasoning_summary !== false
@@ -160,6 +186,13 @@ function renderAccounts(accounts) {
     statusBadge.className = `pill ${acct.enabled ? "pill-ok" : "pill-err"}`
     statusBadge.textContent = acct.enabled ? "已启用" : "已停用"
     title.appendChild(statusBadge)
+    if (acct.enabled && acct.cooldown?.until > Date.now()) {
+      const badge = document.createElement("span")
+      badge.className = "pill pill-warn"
+      const reason = acct.cooldown.status === 401 ? "认证异常" : `HTTP ${acct.cooldown.status}`
+      badge.textContent = `${reason} · 冷却至 ${new Date(acct.cooldown.until).toLocaleTimeString()}`
+      title.appendChild(badge)
+    }
 
     const actions = document.createElement("div")
     actions.className = "row"
@@ -207,7 +240,7 @@ function renderAccounts(accounts) {
 
     const statsMeta = document.createElement("div")
     statsMeta.className = "acct-meta"
-    statsMeta.textContent = `统计: 请求 ${fmtNum(s.totalRequests)} (成 ${fmtNum(s.successRequests)} / 败 ${fmtNum(s.errorRequests)}) · Tokens ${fmtNum(s.totalTokens)} (入 ${fmtNum(s.inputTokens)} / 出 ${fmtNum(s.outputTokens)})`
+    statsMeta.textContent = `账号尝试 ${fmtNum(s.totalRequests)} (成 ${fmtNum(s.successRequests)} / 败 ${fmtNum(s.errorRequests)}) · Tokens ${fmtNum(s.totalTokens)} (入 ${fmtNum(s.inputTokens)} / 出 ${fmtNum(s.outputTokens)})`
 
     const keyRow = document.createElement("div")
     keyRow.className = "acct-key-row"
@@ -265,10 +298,18 @@ function renderStats(payload) {
   $("kpi-success-rate").textContent = `成功率 ${ratePct}% (成 ${fmtNum(okReqs)} / 败 ${fmtNum(errReqs)})`
   $("kpi-total-tokens").textContent = fmtNum(s.totalTokens)
   $("kpi-token-split").textContent = `输入 ${fmtNum(s.inputTokens)} / 输出 ${fmtNum(s.outputTokens)}`
-  $("kpi-cached-tokens").textContent = fmtNum(s.cachedInputTokens)
-  $("kpi-reasoning-tokens").textContent = `思考 ${fmtNum(s.reasoningOutputTokens)}`
+  $("kpi-cache-rate").textContent = s.inputTokens ? `${(s.cacheHitRate * 100).toFixed(1)}%` : "—"
+  $("kpi-token-details").textContent = `缓存 ${fmtNum(s.cachedInputTokens)} / 思考 ${fmtNum(s.reasoningOutputTokens)} Tokens`
   $("kpi-latency").textContent = `${fmtNum(avgMs)} ms`
   $("kpi-accounts").textContent = `${enabledCount} / ${accts.length} 个已启用账号`
+  $("kpi-ttft").textContent = s.ttftSamples ? `${fmtNum(Math.round(s.avgTtftMs))} ms` : "—"
+  $("kpi-ttft-samples").textContent = `${fmtNum(s.ttftSamples)} 次首个可见事件`
+  $("kpi-hot-attach").textContent = fmtNum(s.hotAttachHits)
+  $("kpi-hot-split").textContent = `会话 ${fmtNum(s.convHotAttachHits)} / 备用 ${fmtNum(s.standbyHotAttachHits)}`
+  $("kpi-conv-reuse").textContent = fmtNum(s.convReuseHits)
+  $("kpi-standby").textContent = `备用线程命中 ${fmtNum(s.standbyHits)}`
+  $("kpi-failover").textContent = fmtNum(s.failoverCount)
+  $("kpi-overflow").textContent = `上下文溢出恢复 ${fmtNum(s.overflowRecoveries)}`
 
   const modelsBody = $("stats-models-body")
   modelsBody.replaceChildren()
@@ -312,7 +353,7 @@ function renderStats(payload) {
       const timeStr = r.at ? new Date(r.at).toLocaleTimeString() : "-"
       tr.append(
         createCell(timeStr),
-        createCell(r.accountLabel || "-"),
+        createCell(r.failoverCount ? `${r.accountLabel} · 切换 ${r.failoverCount} 次` : r.accountLabel || "-"),
         createCell(`${r.model || "-"} · ${r.path || ""}`),
         createCell(`${r.status} · ${r.latencyMs}ms`),
         createCell(fmtNum(r.totalTokens)),
@@ -351,7 +392,7 @@ function renderErrorLogs(logs) {
     msgCell.className = "err-msg-cell"
     tr.append(
       createCell(timeStr),
-      createCell(log.accountLabel || "-"),
+      createCell(log.failoverToAccountLabel ? `${log.accountLabel} → ${log.failoverToAccountLabel}` : log.accountLabel || "-"),
       createCell(`${log.model || "-"} · ${log.path || ""}`),
       createCell(codeStr),
       createCell(`${log.latencyMs || 0}ms`),
@@ -375,11 +416,16 @@ async function loadAccounts() {
   renderAccounts(data.accounts || [])
 }
 
-async function loadStats() {
-  const res = await apiFetch("/admin/stats")
+async function loadStats(signal) {
+  const res = await apiFetch("/api/stats", { signal })
+  if (res.status === 401) {
+    csrfToken = ""
+    setLoggedInView(false)
+    return
+  }
   if (!res.ok) return
   const data = await res.json()
-  renderStats(data)
+  if (!signal?.aborted) renderStats(data)
 }
 
 async function loadModels() {
@@ -808,6 +854,7 @@ document.addEventListener("DOMContentLoaded", () => {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          ultrafast_mode: $("opt-ultrafast-mode").checked,
           fast_mode: $("opt-fast-mode").checked,
           ultra_effort: $("opt-ultra-effort").checked,
           reasoning_summary: $("opt-reasoning-summary").checked,
@@ -834,5 +881,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
   $("test-form").addEventListener("submit", runModelTest)
 
+  document.addEventListener("visibilitychange", scheduleStatsRefresh)
+  window.addEventListener("pagehide", stopStatsPolling)
+  window.addEventListener("pageshow", scheduleStatsRefresh)
   checkSession()
 })

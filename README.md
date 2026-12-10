@@ -103,6 +103,7 @@ Then run `opencode auth login`.
 
 | Option | Default | Description |
 | --- | --- | --- |
+| `ultrafast_mode` | `false` | Default `serviceTier='ultrafast'` on supported models (e.g. `gpt-6.2-sol`) when the caller omits `service_tier`; falls back to `fast` if `fast_mode` is also on. |
 | `fast_mode` | `false` | Default `serviceTier='fast'` when the caller omits `service_tier`. |
 | `ultra_effort` | `false` | Default reasoning effort to `ultra` when unspecified. |
 | `reasoning_summary` | `true` | Stream reasoning summary deltas from `ThreadService/Attach`. |

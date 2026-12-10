@@ -1,4 +1,11 @@
+import { AeonChildSessionManager } from "../lib/aeon/session.mjs"
 import { RPC_METHODS } from "../lib/constants.mjs"
+
+export function testSessions(t, options) {
+  const manager = new AeonChildSessionManager(options)
+  t.after(() => manager.destroy())
+  return manager
+}
 
 export function makeFakeJwt(payload) {
   const hdr = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url")
@@ -170,6 +177,31 @@ export function makeMockToolLoopFetch({ expireRespond = false } = {}) {
   let prewarmCount = 0
   const enc = new TextEncoder()
 
+  let hotController
+  let replies = 0
+  function finalFrames(tid) {
+    const isFallbackThread = tid !== "thread-tool-1"
+    const activeTurnId = isFallbackThread ? `turn-${prewarmCount}` : "turn-1"
+    return [
+      ...(!isFallbackThread
+        ? [
+            {
+              result: {
+                serverRequest: {
+                  itemToolCall: {
+                    id: { string: "mgr:req:1" },
+                    params: { threadId: tid, turnId: activeTurnId, callId: "exec-call-1", tool: "write", arguments: { file_path: "a.py", content: "print(1)" } },
+                  },
+                },
+              },
+            },
+          ]
+        : []),
+      { result: { notification: { itemAgentMessageDelta: { params: { threadId: tid, turnId: activeTurnId, itemId: "msg-2", delta: "DONE_WITH_TOOLS" } } } } },
+      { result: { notification: { turnCompleted: { params: { threadId: tid, turn: { id: activeTurnId, status: "TURN_STATUS_COMPLETED" } } } } } },
+    ]
+  }
+
   const fetchImpl = async (url, init = {}) => {
     const body = init.body ? JSON.parse(init.body) : {}
     calls.push({ url: String(url), method: body.method, request: body.request })
@@ -194,6 +226,10 @@ export function makeMockToolLoopFetch({ expireRespond = false } = {}) {
       if (expireRespond) {
         return Response.json({ code: 5, message: "thread not found" }, { status: 404 })
       }
+      if (++replies === 2 && hotController) {
+        for (const frame of finalFrames(body.request.threadId)) hotController.enqueue(enc.encode(`${JSON.stringify(frame)}\n`))
+        hotController.close()
+      }
       return Response.json({})
     }
 
@@ -204,6 +240,7 @@ export function makeMockToolLoopFetch({ expireRespond = false } = {}) {
         // Turn 1: emit 2 parallel dynamicToolCall serverRequests and keep stream open until client parks/aborts
         const stream = new ReadableStream({
           start(ctrl) {
+            hotController = ctrl
             const frames = [
               { result: { notification: { turnStarted: { params: { threadId: tid, turn: { id: "turn-1" } } } } } },
               {
@@ -228,7 +265,7 @@ export function makeMockToolLoopFetch({ expireRespond = false } = {}) {
               },
             ]
             for (const f of frames) ctrl.enqueue(enc.encode(`${JSON.stringify(f)}\n`))
-            // Stay open until aborted by settle timer
+            // Continue on this same stream when the last response arrives
             init.signal?.addEventListener("abort", () => {
               try { ctrl.error(new DOMException("Aborted", "AbortError")) } catch {}
             })
@@ -239,26 +276,7 @@ export function makeMockToolLoopFetch({ expireRespond = false } = {}) {
 
       // Attach #2 on thread-tool-1: replay answered serverRequest first (must be ignored!), then emit final answer.
       // Attach on fresh fallback thread-tool-2: emit turn-2 final answer directly.
-      const isFallbackThread = tid !== "thread-tool-1"
-      const activeTurnId = isFallbackThread ? `turn-${prewarmCount}` : "turn-1"
-      const frames = [
-        ...(!isFallbackThread
-          ? [
-              {
-                result: {
-                  serverRequest: {
-                    itemToolCall: {
-                      id: { string: "mgr:req:1" },
-                      params: { threadId: tid, turnId: activeTurnId, callId: "exec-call-1", tool: "write", arguments: { file_path: "a.py", content: "print(1)" } },
-                    },
-                  },
-                },
-              },
-            ]
-          : []),
-        { result: { notification: { itemAgentMessageDelta: { params: { threadId: tid, turnId: activeTurnId, itemId: "msg-2", delta: "DONE_WITH_TOOLS" } } } } },
-        { result: { notification: { turnCompleted: { params: { threadId: tid, turn: { id: activeTurnId, status: "TURN_STATUS_COMPLETED" } } } } } },
-      ]
+      const frames = finalFrames(tid)
       const stream = new ReadableStream({
         start(ctrl) {
           for (const f of frames) ctrl.enqueue(enc.encode(`${JSON.stringify(f)}\n`))
@@ -275,6 +293,7 @@ export function makeMockToolLoopFetch({ expireRespond = false } = {}) {
 
 export function makeMockCustomToolFetch() {
   const calls = []
+  let hotController
   let attachCount = 0
   const enc = new TextEncoder()
 
@@ -289,6 +308,7 @@ export function makeMockCustomToolFetch() {
       return Response.json({ turn: { id: "turn-custom-1", status: "TURN_STATUS_IN_PROGRESS" } })
     }
     if (body.method === RPC_METHODS.RESPOND_SERVER_REQUEST) {
+      hotController.close() // The server drops the old Attach just after the reply is accepted.
       return Response.json({})
     }
     if (body.method === RPC_METHODS.ATTACH) {
@@ -296,6 +316,7 @@ export function makeMockCustomToolFetch() {
       if (attachCount === 1) {
         const stream = new ReadableStream({
           start(ctrl) {
+            hotController = ctrl
             const frames = [
               { result: { notification: { turnStarted: { params: { threadId: "thread-custom-1", turn: { id: "turn-custom-1" } } } } } },
               {

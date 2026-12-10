@@ -5,8 +5,10 @@ import {
   NPM_CHAT,
   NPM_RESPONSES,
   PROVIDER_ID,
+  GATEWAY_REQUEST,
   PROVIDER_NAME,
   VIRTUAL_IMAGE_MODELS,
+  resolveDefaultServiceTier,
 } from "./lib/constants.mjs"
 import {
   defaultCodexAuthPath,
@@ -15,6 +17,7 @@ import {
   refreshOAuthToken,
   resolveUpstreamCredential,
 } from "./lib/auth.mjs"
+import { AeonChildSessionManager, sessionAccountId } from "./lib/aeon/session.mjs"
 import {
   listLiveModels,
   readAccountRateLimits,
@@ -236,7 +239,10 @@ async function importLocalCodexSignIn({ signal } = {}) {
   }
 }
 
-export async function CodexAeonPlugin({ client, magpie } = {}) {
+export async function CodexAeonPlugin({ client, magpie, directory, allowLocalFallback = true, fetchImpl, sessionManager = new AeonChildSessionManager() } = {}) {
+  // Cache latest live model catalog from DiscoveryService/ListModels so option-based
+  // default service_tier selection knows which models support ultrafast dynamically.
+  const liveModelsCache = new Map()
   async function persistRefreshedAuth(oldAuth, cred) {
     if (!cred?.refreshed || !client?.auth?.set) return
     try {
@@ -261,7 +267,15 @@ export async function CodexAeonPlugin({ client, magpie } = {}) {
     } catch {}
   }
 
+  const dispose = () => {
+    sessionManager.destroy()
+    liveModelsCache.clear()
+  }
   return {
+    dispose,
+    event({ event }) {
+      if (event?.type === "server.instance.disposed" && (!directory || directory === event.properties?.directory)) dispose()
+    },
     auth: {
       provider: PROVIDER_ID,
       icon: ICON_DATA_URI,
@@ -274,6 +288,21 @@ export async function CodexAeonPlugin({ client, magpie } = {}) {
         en: "Codex auth.json (~/.codex/auth.json)",
       },
       options: [
+        {
+          key: "ultrafast_mode",
+          placement: "top",
+          default: false,
+          label: "Default Ultrafast mode (6.2-Sol)",
+          labels: {
+            zh: "默认开启 Ultrafast 极速模式 (6.2-Sol)",
+            en: "Default Ultrafast mode (6.2-Sol)",
+          },
+          description:
+            "Sends serviceTier='ultrafast' on supported models (e.g. gpt-6.2-sol) when the caller omits service_tier. Other models fall back to fast if Fast mode is on, otherwise default.",
+          descriptions: {
+            zh: "调用方未显式传入 service_tier 时，对支持 Ultrafast 的模型（如 gpt-6.2-sol）默认以 serviceTier='ultrafast' 发起请求；不支持的模型在开启 Fast 模式时自动回退为 fast，否则使用默认速度。",
+          },
+        },
         {
           key: "fast_mode",
           placement: "top",
@@ -354,7 +383,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}) {
         for (const text of texts) {
           try {
             const parsed = parseCodexAuthText(text, "imported auth.json")
-            await listLiveModels(parsed, { signal })
+            await listLiveModels(parsed, { signal, fetchImpl })
             results.push({
               type: "success",
               provider: PROVIDER_ID,
@@ -382,7 +411,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}) {
         const md = auth.metadata && typeof auth.metadata === "object" ? auth.metadata : {}
         if (md.source === "codex-cli" || md.source === "magpie-codex") {
           try {
-            const local = readLocalCodexAuth(md.authPath || defaultCodexAuthPath())
+            const local = readLocalCodexAuth(md.authPath || defaultCodexAuthPath(), { source: md.source, accountId: md.accountId })
             if (local && local.accessToken && local.accessToken !== auth.access) {
               return {
                 access: local.accessToken,
@@ -409,11 +438,11 @@ export async function CodexAeonPlugin({ client, magpie } = {}) {
 
       async usage(getAuth, _provider, { signal } = {}) {
         const stored = await getAuth()
-        const cred = await resolveUpstreamCredential(stored, { allowLocalFallback: false, signal })
+        const cred = await resolveUpstreamCredential(stored, { allowLocalFallback: false, signal, fetchImpl })
         if (!cred) return { error: "not signed in", signIn: "kept" }
         await persistRefreshedAuth(stored, cred)
         try {
-          const rl = await readAccountRateLimits(cred, { signal })
+          const rl = await readAccountRateLimits(cred, { signal, fetchImpl })
           if (!rl) return { user: cred.email || cred.accountId, plan: formatPlanName(cred.plan), windows: [], signIn: "kept" }
           const windows = magpieUsageWindows(rl)
           return {
@@ -433,7 +462,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}) {
 
       async loader(getAuth) {
         const stored = await getAuth()
-        const cred = await resolveUpstreamCredential(stored, { allowLocalFallback: true })
+        const cred = await resolveUpstreamCredential(stored, { allowLocalFallback, fetchImpl })
         if (!cred) return {}
         await persistRefreshedAuth(stored, cred)
 
@@ -441,17 +470,22 @@ export async function CodexAeonPlugin({ client, magpie } = {}) {
           baseURL: VIRTUAL_BASE_URL,
           apiKey: cred.accessToken,
           async fetch(input, init = {}) {
+            const request = init[GATEWAY_REQUEST]
+            const startTime = request?.startTime ?? performance.now()
             const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input?.url || ""
             const pathname = new URL(rawUrl, VIRTUAL_BASE_URL).pathname
             const method = (init.method || (input instanceof Request ? input.method : "POST")).toUpperCase()
             const signal = init.signal || (input instanceof Request ? input.signal : undefined)
 
-            const freshStored = await getAuth().catch(() => stored)
-            const liveCred = (await resolveUpstreamCredential(freshStored, { allowLocalFallback: true, signal })) || cred
+            const freshStored = await getAuth()
+            const liveCred = await resolveUpstreamCredential(freshStored, { allowLocalFallback, signal, fetchImpl })
+            if (!liveCred) return Response.json({ error: { message: "Account credentials unavailable" } }, { status: 401 })
             await persistRefreshedAuth(freshStored, liveCred)
 
             if (method === "GET" && /\/models\/?$/i.test(pathname)) {
-              const live = await listLiveModels(liveCred, { signal }).catch(() => [])
+              const live = await listLiveModels(liveCred, { signal, fetchImpl }).catch(() => [])
+              signal?.throwIfAborted()
+              if (live.length) liveModelsCache.set(sessionAccountId(liveCred), live)
               const base = live.length ? live : DEFAULT_MODELS
               const seen = new Set(base.map((m) => m.id))
               const virtual = VIRTUAL_IMAGE_MODELS.filter((m) => !seen.has(m.id))
@@ -467,6 +501,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}) {
               bodyText = Buffer.from(init.body).toString("utf8")
             } else if (input instanceof Request) bodyText = await input.text()
 
+            signal?.throwIfAborted()
             let body = {}
             try {
               body = bodyText ? JSON.parse(bodyText) : {}
@@ -474,7 +509,17 @@ export async function CodexAeonPlugin({ client, magpie } = {}) {
               return Response.json({ error: { message: "Invalid JSON request body", type: "invalid_request_error" } }, { status: 400 })
             }
 
-            const optionDefaultTier = getBoolOption(magpie, "fast_mode", false) ? "fast" : null
+            if (!body || typeof body !== "object" || Array.isArray(body)) {
+              return Response.json({ error: { message: "Expected a JSON object", type: "invalid_request_error" } }, { status: 400 })
+            }
+
+            const isImagesEndpoint = /\/images\/generations\/?$/i.test(pathname)
+            const optionDefaultTier = resolveDefaultServiceTier({
+              modelId: isImagesEndpoint ? body?.model || "gpt-image-2" : body?.model,
+              ultrafastMode: getBoolOption(magpie, "ultrafast_mode", false),
+              fastMode: getBoolOption(magpie, "fast_mode", false),
+              liveModels: liveModelsCache.get(sessionAccountId(liveCred)),
+            })
             const defaults = {
               defaultEffort: getBoolOption(magpie, "ultra_effort", false) ? "ultra" : "medium",
               defaultServiceTier: optionDefaultTier,
@@ -486,8 +531,9 @@ export async function CodexAeonPlugin({ client, magpie } = {}) {
             // the gateway records. magpie.usage is only for requests the plugin
             // sends on its own; calling it per turn would count turns twice.
 
+            const onComplete = request?.onComplete
             if (/\/images\/generations\/?$/i.test(pathname)) {
-              return executeImagesRequest(body, liveCred, { warmPool, signal, defaults })
+              return executeImagesRequest(body, liveCred, { warmPool, signal, defaults, sessionManager, fetchImpl, onComplete, startTime })
             }
 
             let parsed
@@ -501,6 +547,11 @@ export async function CodexAeonPlugin({ client, magpie } = {}) {
 
             return executeProtocolRequest(parsed, liveCred, {
               warmPool,
+              sessionManager,
+              onComplete,
+              startTime,
+              replayHistory: request?.priorTurns,
+              fetchImpl,
               signal,
             })
           },
@@ -533,14 +584,15 @@ export async function CodexAeonPlugin({ client, magpie } = {}) {
           return map
         }
         const withVirtual = (models) => addVirtual(Object.fromEntries(models.map((m) => [m.id, toRuntimeModel(m)])))
-        const cred = await resolveUpstreamCredential(auth, { allowLocalFallback: false, signal }).catch(() => null)
+        const cred = await resolveUpstreamCredential(auth, { allowLocalFallback: false, signal, fetchImpl }).catch(() => null)
         if (!cred) {
           if (Array.isArray(provider.models)) return withVirtual(provider.models)
           return addVirtual({ ...(provider?.models || {}) })
         }
         try {
-          const live = await listLiveModels(cred, { signal })
+          const live = await listLiveModels(cred, { signal, fetchImpl })
           if (live.length > 0) {
+            liveModelsCache.set(sessionAccountId(cred), live)
             return withVirtual(live)
           }
         } catch (err) {

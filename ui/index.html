@@ -72,14 +72,34 @@
               <small id="kpi-token-split">输入 0 / 输出 0</small>
             </div>
             <div class="kpi-box">
-              <span>缓存命中 & 思考 Tokens</span>
-              <strong id="kpi-cached-tokens">0</strong>
-              <small id="kpi-reasoning-tokens">思考 0</small>
+              <span title="累计实测缓存输入 Tokens ÷ 累计实测输入 Tokens，排除估算用量">输入缓存命中率</span>
+              <strong id="kpi-cache-rate">—</strong>
+              <small id="kpi-token-details">缓存 0 / 思考 0 Tokens</small>
             </div>
             <div class="kpi-box">
               <span>平均耗时 & 账号数</span>
               <strong id="kpi-latency">0 ms</strong>
               <small id="kpi-accounts">0 个已启用账号</small>
+            </div>
+            <div class="kpi-box">
+              <span>平均首字延迟 (TTFT)</span>
+              <strong id="kpi-ttft">—</strong>
+              <small id="kpi-ttft-samples">0 次首个可见事件</small>
+            </div>
+            <div class="kpi-box">
+              <span>热 Attach 命中</span>
+              <strong id="kpi-hot-attach">0</strong>
+              <small id="kpi-hot-split">会话 0 / 备用 0</small>
+            </div>
+            <div class="kpi-box">
+              <span>会话线程复用</span>
+              <strong id="kpi-conv-reuse">0</strong>
+              <small id="kpi-standby">备用线程命中 0</small>
+            </div>
+            <div class="kpi-box">
+              <span>故障转移次数</span>
+              <strong id="kpi-failover">0</strong>
+              <small id="kpi-overflow">上下文溢出恢复 0</small>
             </div>
           </div>
 
@@ -134,7 +154,7 @@
                 <thead>
                   <tr>
                     <th>时间</th>
-                    <th>账号</th>
+                    <th>失败账号 → 接替账号</th>
                     <th>模型 / 路径</th>
                     <th>状态 / 错误码</th>
                     <th>耗时</th>
@@ -174,7 +194,7 @@
                   <input id="import-set-default" type="checkbox" />
                   <span>
                     <strong>设为默认账号</strong>
-                    <small>管理员 Key 未指定账号时默认路由到它</small>
+                    <small>默认路由优先使用此账号，冷却期间使用其他已启用账号</small>
                   </span>
                 </label>
               </div>
@@ -234,6 +254,13 @@
           </div>
 
           <form id="options-form" class="stack">
+            <label class="toggle">
+              <input id="opt-ultrafast-mode" type="checkbox" />
+              <span>
+                <strong>默认开启 Ultrafast 极速模式 (6.2-Sol)</strong>
+                <small>支持 Ultrafast 的模型（如 gpt-6.2-sol）默认使用 serviceTier='ultrafast'；其他模型在开启 Fast 时自动回退为 fast</small>
+              </span>
+            </label>
             <label class="toggle">
               <input id="opt-fast-mode" type="checkbox" />
               <span>

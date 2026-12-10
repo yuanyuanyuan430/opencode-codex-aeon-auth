@@ -1,14 +1,13 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { RPC_METHODS } from "../lib/constants.mjs"
-import { AeonChildSessionManager } from "../lib/aeon-client.mjs"
 import { parseResponsesRequest, parseChatRequest, parseAnthropicRequest, executeProtocolRequest, executeImagesRequest, imagesFromChatCompletion } from "../lib/translator.mjs"
-import { makeMockAsbFetch, makeMockImageFetch, makeMockToolLoopFetch, makeMockCustomToolFetch } from "./helpers.mjs"
+import { testSessions, makeMockAsbFetch, makeMockImageFetch, makeMockToolLoopFetch, makeMockCustomToolFetch } from "./helpers.mjs"
 
-test("server-side image generation surfaces across protocols", async () => {
+test("server-side image generation surfaces across protocols", async (t) => {
   const cred = { accessToken: "tok", accountId: "acct-1" }
   const { fetchImpl } = makeMockImageFetch()
-  const mgr = new AeonChildSessionManager()
+  const mgr = testSessions(t)
 
   const responsesReq = parseResponsesRequest({ model: "gpt-6.2-sol", input: "draw an apple", stream: false })
   const responsesBody = await (
@@ -47,10 +46,10 @@ test("server-side image generation surfaces across protocols", async () => {
   assert.equal(sseText.includes('"type":"message"'), false)
 })
 
-test("Images API requests draw through the chat pipeline and return b64_json", async () => {
+test("Images API requests draw through the chat pipeline and return b64_json", async (t) => {
   const cred = { accessToken: "tok", accountId: "acct-1" }
   const { fetchImpl } = makeMockImageFetch()
-  const mgr = new AeonChildSessionManager()
+  const mgr = testSessions(t)
 
   const res = await executeImagesRequest(
     { model: "gpt-image-2", prompt: "draw an apple", n: 1 },
@@ -70,7 +69,7 @@ test("Images API requests draw through the chat pipeline and return b64_json", a
   assert.deepEqual(imagesFromChatCompletion({ choices: [{ message: { content: "hi" } }] }), [])
 })
 
-test("executeProtocolRequest streams OpenAI Responses SSE from aeon_child Attach + AddUserMessage with serviceTier", async () => {
+test("executeProtocolRequest streams OpenAI Responses SSE from aeon_child Attach + AddUserMessage with serviceTier", async (t) => {
   const { fetchImpl, calls } = makeMockAsbFetch()
   const parsed = parseResponsesRequest({
     model: "gpt-6.2-astra",
@@ -83,7 +82,7 @@ test("executeProtocolRequest streams OpenAI Responses SSE from aeon_child Attach
   const res = await executeProtocolRequest(
     parsed,
     { accessToken: "tok", accountId: "acct-1" },
-    { fetchImpl, warmPool: false },
+    { fetchImpl, warmPool: false, sessionManager: testSessions(t) },
   )
   assert.equal(res.status, 200)
   assert.match(res.headers.get("content-type"), /text\/event-stream/)
@@ -110,13 +109,13 @@ test("executeProtocolRequest streams OpenAI Responses SSE from aeon_child Attach
   assert.deepEqual(calls[2].request.serviceTier, { string: "fast" })
 })
 
-test("Chat Completions, Responses, and Anthropic native dynamicTools + RespondServerRequest loop", async () => {
+test("Chat Completions, Responses, and Anthropic native dynamicTools + RespondServerRequest loop", async (t) => {
   const cred = { accessToken: "tok", accountId: "acct-1" }
 
   // 1. OpenAI Chat Completions streaming parallel tool_calls -> RespondServerRequest continuation
   {
     const { fetchImpl, calls } = makeMockToolLoopFetch()
-    const mgr = new AeonChildSessionManager()
+    const mgr = testSessions(t)
     const chatTools = [
       { type: "function", function: { name: "write", description: "write file", parameters: { type: "object", properties: { file_path: { type: "string" } } } } },
       { type: "function", function: { name: "read", description: "read file", parameters: { type: "object", properties: { file_path: { type: "string" } } } } },
@@ -186,7 +185,7 @@ test("Chat Completions, Responses, and Anthropic native dynamicTools + RespondSe
   // 2. OpenAI Responses function_call -> function_call_output continuation
   {
     const { fetchImpl, calls } = makeMockToolLoopFetch()
-    const mgr = new AeonChildSessionManager()
+    const mgr = testSessions(t)
     const req1 = parseResponsesRequest({
       model: "gpt-6.2-astra",
       instructions: "Codex instructions",
@@ -219,7 +218,7 @@ test("Chat Completions, Responses, and Anthropic native dynamicTools + RespondSe
   // 3. Anthropic Messages tool_use -> tool_result continuation
   {
     const { fetchImpl, calls } = makeMockToolLoopFetch()
-    const mgr = new AeonChildSessionManager()
+    const mgr = testSessions(t)
     const req1 = parseAnthropicRequest({
       model: "gpt-6.2-astra",
       system: "Claude Code system",
@@ -261,7 +260,7 @@ test("Chat Completions, Responses, and Anthropic native dynamicTools + RespondSe
   // 4. Expired parked thread gracefully falls back to fresh Prewarm + AddUserMessage
   {
     const { fetchImpl, calls } = makeMockToolLoopFetch({ expireRespond: true })
-    const mgr = new AeonChildSessionManager()
+    const mgr = testSessions(t)
     const tools = [{ type: "function", function: { name: "write", description: "write", parameters: { type: "object" } } }]
     const req1 = parseChatRequest({ model: "gpt-6.2-astra", messages: [{ role: "user", content: "go" }], tools, stream: false })
     const res1 = await executeProtocolRequest(req1, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
@@ -288,7 +287,7 @@ test("Chat Completions, Responses, and Anthropic native dynamicTools + RespondSe
   // 5. Stateless multi-turn Chat Completions reuses warm thread across Turn 1 -> Turn 2 without re-Prewarm
   {
     const { fetchImpl, calls } = makeMockAsbFetch({ replyChunks: ["FIRST_REPLY"] })
-    const mgr = new AeonChildSessionManager()
+    const mgr = testSessions(t)
     const tools = [{ type: "function", function: { name: "write", description: "write", parameters: { type: "object" } } }]
 
     const turn1 = parseChatRequest({
@@ -342,7 +341,7 @@ test("Chat Completions, Responses, and Anthropic native dynamicTools + RespondSe
   }
 })
 
-test("Interleaved reasoning/text SSE opens distinct items/blocks and filters stale turnId events", async () => {
+test("Interleaved reasoning/text SSE opens distinct items/blocks and filters stale turnId events", async (t) => {
   const enc = new TextEncoder()
   const fetchImpl = async (_url, init = {}) => {
     const body = init.body ? JSON.parse(init.body) : {}
@@ -380,7 +379,7 @@ test("Interleaved reasoning/text SSE opens distinct items/blocks and filters sta
 
   // OpenAI Responses interleaved SSE
   const rParsed = parseResponsesRequest({ model: "gpt-6.2-astra", input: "hi", stream: true })
-  const rRes = await executeProtocolRequest(rParsed, { accessToken: "tok", accountId: "acct-1" }, { fetchImpl, warmPool: false, sessionManager: new AeonChildSessionManager() })
+  const rRes = await executeProtocolRequest(rParsed, { accessToken: "tok", accountId: "acct-1" }, { fetchImpl, warmPool: false, sessionManager: testSessions(t) })
   const rText = await rRes.text()
   assert.ok(!rText.includes("stale-call"))
   const addedMatches = [...rText.matchAll(/event: response\.output_item\.added\ndata: ([^\n]+)/g)].map((m) => JSON.parse(m[1]))
@@ -409,7 +408,7 @@ test("Interleaved reasoning/text SSE opens distinct items/blocks and filters sta
   assert.equal(aParsed.inputItems.length, 2)
   assert.equal(aParsed.inputItems[1].image.image.url, "https://example.com/a.png")
 
-  const aRes = await executeProtocolRequest(aParsed, { accessToken: "tok", accountId: "acct-1" }, { fetchImpl, warmPool: false, sessionManager: new AeonChildSessionManager() })
+  const aRes = await executeProtocolRequest(aParsed, { accessToken: "tok", accountId: "acct-1" }, { fetchImpl, warmPool: false, sessionManager: testSessions(t) })
   const aText = await aRes.text()
   const blockStarts = [...aText.matchAll(/event: content_block_start\ndata: ([^\n]+)/g)].map((m) => JSON.parse(m[1]))
   assert.deepEqual(blockStarts.map((x) => x.index), [0, 1, 2, 3])
@@ -418,7 +417,7 @@ test("Interleaved reasoning/text SSE opens distinct items/blocks and filters sta
   assert.equal(msgDelta.usage.cache_read_input_tokens, 10)
 })
 
-test("SERVER_OVERLOADED with willRetry=true fails fast with HTTP 503 instead of returning HTTP 200 SSE", async () => {
+test("SERVER_OVERLOADED with willRetry=true fails fast with HTTP 503 instead of returning HTTP 200 SSE", async (t) => {
   const enc = new TextEncoder()
   let interrupted = 0
   const fetchImpl = async (_url, init = {}) => {
@@ -469,7 +468,7 @@ test("SERVER_OVERLOADED with willRetry=true fails fast with HTTP 503 instead of 
 
   // OpenAI Responses streaming returns real HTTP 503 JSON before committing SSE
   const rParsed = parseResponsesRequest({ model: "gpt-6.2-astra", input: "hi", stream: true })
-  const rRes = await executeProtocolRequest(rParsed, { accessToken: "tok", accountId: "acct-1" }, { fetchImpl, warmPool: false, sessionManager: new AeonChildSessionManager() })
+  const rRes = await executeProtocolRequest(rParsed, { accessToken: "tok", accountId: "acct-1" }, { fetchImpl, warmPool: false, sessionManager: testSessions(t) })
   assert.equal(rRes.status, 503)
   assert.equal(rRes.headers.get("retry-after"), "2")
   const rJson = await rRes.json()
@@ -479,7 +478,7 @@ test("SERVER_OVERLOADED with willRetry=true fails fast with HTTP 503 instead of 
 
   // Anthropic Messages streaming returns real HTTP 503 overloaded_error JSON
   const aParsed = parseAnthropicRequest({ model: "gpt-6.2-astra", messages: [{ role: "user", content: "hi" }], stream: true })
-  const aRes = await executeProtocolRequest(aParsed, { accessToken: "tok", accountId: "acct-1" }, { fetchImpl, warmPool: false, sessionManager: new AeonChildSessionManager() })
+  const aRes = await executeProtocolRequest(aParsed, { accessToken: "tok", accountId: "acct-1" }, { fetchImpl, warmPool: false, sessionManager: testSessions(t) })
   assert.equal(aRes.status, 503)
   const aJson = await aRes.json()
   assert.equal(aJson.type, "error")
@@ -487,10 +486,10 @@ test("SERVER_OVERLOADED with willRetry=true fails fast with HTTP 503 instead of 
   assert.match(aJson.error.message, /at capacity/i)
 })
 
-test("freeform custom tools stream custom_tool_call events and resume from custom_tool_call_output", async () => {
+test("freeform custom tools stream custom_tool_call events and resume from custom_tool_call_output", async (t) => {
   const cred = { accessToken: "tok", accountId: "acct-1" }
   const { fetchImpl, calls } = makeMockCustomToolFetch()
-  const mgr = new AeonChildSessionManager()
+  const mgr = testSessions(t)
   const tools = [
     {
       type: "custom",
@@ -537,7 +536,7 @@ test("freeform custom tools stream custom_tool_call events and resume from custo
   assert.equal(calls.filter((c) => c.method === RPC_METHODS.PREWARM).length, 1)
 })
 
-test("additional_tools -> namespace -> custom tools stream custom_tool_call with namespace and resume cleanly", async () => {
+test("additional_tools -> namespace -> custom tools stream custom_tool_call with namespace and resume cleanly", async (t) => {
   const cred = { accessToken: "tok", accountId: "acct-1" }
   const enc = new TextEncoder()
   const calls = []
@@ -584,15 +583,7 @@ test("additional_tools -> namespace -> custom tools stream custom_tool_call with
       const stream = new ReadableStream({
         start(ctrl) {
           for (const f of frames) ctrl.enqueue(enc.encode(`${JSON.stringify(f)}\n`))
-          if (attachCount > 1) {
-            ctrl.close()
-          } else {
-            init.signal?.addEventListener("abort", () => {
-              try {
-                ctrl.error(new DOMException("Aborted", "AbortError"))
-              } catch {}
-            })
-          }
+          ctrl.close() // EOF at the park boundary forces a new Attach on continuation.
         },
       })
       return new Response(stream, { status: 200, headers: { "Content-Type": "application/x-ndjson" } })
@@ -600,7 +591,7 @@ test("additional_tools -> namespace -> custom tools stream custom_tool_call with
     return Response.json({})
   }
 
-  const mgr = new AeonChildSessionManager()
+  const mgr = testSessions(t)
   const additionalToolsItem = {
     type: "additional_tools",
     tools: [
@@ -645,4 +636,90 @@ test("additional_tools -> namespace -> custom tools stream custom_tool_call with
   const json2 = await res2.json()
   assert.equal(json2.output_text, "FILE_CONTENT")
   assert.equal(calls.filter((c) => c.method === RPC_METHODS.PREWARM).length, 1)
+})
+
+test("Freehand long history resumes two concurrent replies on the original Attach and sends only the next turn", async (t) => {
+  const sessionManager = testSessions(t)
+  const mock = makeMockToolLoopFetch()
+  const cred = { accountId: "freehand", accessToken: "fixture" }
+  let inFlight = 0
+  const both = Promise.withResolvers()
+  const fetchImpl = async (url, init) => {
+    if (JSON.parse(init.body).method === RPC_METHODS.RESPOND_SERVER_REQUEST) {
+      if (++inFlight === 2) both.resolve()
+      let timeout
+      try {
+        await Promise.race([both.promise, new Promise((_, reject) => {
+          timeout = setTimeout(() => reject(new Error("parallel replies serialized")), 1000)
+        })])
+      } finally { clearTimeout(timeout) }
+    }
+    return mock.fetchImpl(url, init)
+  }
+  const history = Array.from({ length: 220 }, (_, i) => ({
+    role: i % 2 ? "assistant" : "user", content: `${i} ${"x".repeat(1000)}`,
+  }))
+  history.push({ role: "user", content: "read both files" })
+  const run = async (input, fetcher = fetchImpl) => {
+    const parsed = parseResponsesRequest({ instructions: "agent config", input })
+    const result = await executeProtocolRequest(parsed, cred, { sessionManager, fetchImpl: fetcher, warmPool: false, toolCallSettleMs: 5 })
+    assert.equal(result.status, 200)
+    return result.json()
+  }
+  const first = await run(history)
+  const outputs = first.output.filter((item) => item.type === "function_call")
+  assert.equal(outputs.length, 2)
+  const continuation = [...history, ...outputs,
+    { type: "function_call_output", call_id: outputs[0].call_id, output: "A" },
+    { role: "developer", content: "[harness] turn 1" },
+    { type: "function_call_output", call_id: outputs[1].call_id, output: "B" },
+    { role: "system", content: "2 min elapsed" }]
+  assert.equal((await run(continuation)).output_text, "DONE_WITH_TOOLS")
+  for (const method of [RPC_METHODS.PREWARM, RPC_METHODS.ATTACH, RPC_METHODS.ADD_USER_MESSAGE]) {
+    assert.equal(mock.calls.filter((c) => c.method === method).length, 1)
+  }
+  const replies = mock.calls.filter((c) => c.method === RPC_METHODS.RESPOND_SERVER_REQUEST)
+  assert.equal(replies.length, 2)
+  assert.equal(replies[1].request.result.dynamicToolCallResponse.contentItems.values[0].inputText.text,
+    "B\n\n[harness] turn 1\n2 min elapsed")
+  const next = makeMockAsbFetch({ replyChunks: ["NEXT"] })
+  const final = await run([...continuation, { role: "assistant", content: "DONE_WITH_TOOLS" },
+    { role: "developer", content: "turn 2" }, { role: "user", content: "continue" }], next.fetchImpl)
+  assert.equal(final.output_text, "NEXT")
+  assert.equal(next.calls.filter((c) => c.method === RPC_METHODS.PREWARM).length, 0)
+  const add = next.calls.find((c) => c.method === RPC_METHODS.ADD_USER_MESSAGE)
+  assert.equal(add.request.threadId, "thread-tool-1")
+  assert.equal(add.request.input.values[0].text.text, "Developer:\nturn 2\n\nUser:\ncontinue")
+})
+
+test("cancelling a live SSE body releases its reader, interrupts once, and never saves partial output", async (t) => {
+  const manager = testSessions(t)
+  const methods = []
+  let cancelled = 0
+  let completed = 0
+  const fetchImpl = async (_url, init) => {
+    const { method } = JSON.parse(init.body)
+    methods.push(method)
+    if (method === RPC_METHODS.PREWARM) return Response.json({ thread: { id: "cancel" } })
+    if (method === RPC_METHODS.ADD_USER_MESSAGE) return Response.json({ turn: { id: "active" } })
+    if (method === RPC_METHODS.ATTACH) return new Response(new ReadableStream({
+      start(ctrl) {
+        ctrl.enqueue(new TextEncoder().encode(JSON.stringify({ result: { notification: {
+          itemAgentMessageDelta: { params: { turnId: "active", delta: "started" } },
+        } } }) + "\n"))
+      },
+      cancel() { cancelled++ },
+    }), { headers: { "content-type": "application/x-ndjson" } })
+    return Response.json({})
+  }
+  const res = await executeProtocolRequest(parseResponsesRequest({ input: "hello", stream: true }), { accountId: "a", accessToken: "fixture" }, {
+    fetchImpl, sessionManager: manager, warmPool: false, onComplete() { completed++ },
+  })
+  const reader = res.body.getReader()
+  assert.ok((await reader.read()).value)
+  await reader.cancel()
+  assert.equal(completed, 0)
+  assert.equal(manager.convThreads.size, 0)
+  assert.equal(cancelled, 1)
+  assert.equal(methods.filter((m) => m === RPC_METHODS.INTERRUPT_TURN).length, 1)
 })

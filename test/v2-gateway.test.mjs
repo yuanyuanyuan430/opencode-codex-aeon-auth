@@ -1,0 +1,400 @@
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import test from "node:test"
+import { createGatewayServer, GatewayStateStore } from "../gateway.mjs"
+import { CodexAeonPlugin } from "../index.mjs"
+import { RPC_METHODS } from "../lib/constants.mjs"
+import { makeMockAsbFetch } from "./helpers.mjs"
+
+const adminKey = "fixture-admin-key"
+const payload = { model: "gpt-6.2-astra", input: "hello" }
+const failure = (status) => Response.json({ error: { message: `fixture ${status}` } }, { status })
+
+async function gateway(t, options = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aeon-v2-gateway-"))
+  const statePath = path.join(dir, "state.json")
+  const { server, store } = await createGatewayServer({ statePath, apiKey: adminKey, allowLocalFallback: false, ...options })
+  const close = async () => {
+    if (!server.listening) return
+    await new Promise((resolve) => {
+      server.close(resolve)
+      server.closeAllConnections?.()
+    })
+  }
+  t.after(async () => { await close(); fs.rmSync(dir, { recursive: true, force: true }) })
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  const get = (url, key = adminKey) => fetch(base + url, { headers: key ? { "x-api-key": key } : {} })
+  const post = (url, body, headers = {}) => fetch(base + url, {
+    method: "POST", headers: { "x-api-key": adminKey, "content-type": "application/json", ...headers }, body: JSON.stringify(body),
+  })
+  const add = (label) => store.upsertAccount({ label, auth: { access: `fixture-${label}`, metadata: { accountId: label } } })
+  return { add, base, close, get, post, statePath, store, stats: () => get("/api/stats").then((r) => r.json()) }
+}
+
+function plugin(respond) {
+  return async () => ({ auth: { loader: async (getAuth) => ({
+    fetch: async (url, init) => respond((await getAuth())?.metadata?.accountId, init, url),
+  }) } })
+}
+
+test("default routing tries healthy accounts once, records each handoff and counts one client request", async (t) => {
+  const codes = { a: 401, b: 429, c: 502, d: 503, e: 504 }
+  const calls = [], cancelled = []
+  const gw = await gateway(t, { pluginFactory: plugin((id, init) => {
+    calls.push(id)
+    assert.deepEqual(JSON.parse(init.body), payload)
+    assert.equal(init.headers.get("x-codex-service-tier"), "fast")
+    assert.equal(init.headers.get("x-api-key"), null)
+    assert.equal(init.headers.get("authorization"), null)
+    if (id === "d") throw Object.assign(new Error("overloaded"), { httpStatus: 503 })
+    if (codes[id]) return new Response(new ReadableStream({ cancel() { cancelled.push(id) } }), {
+      status: codes[id], headers: { "x-failed": "unused" },
+    })
+    return Response.json({ usage: { input_tokens: 80, input_tokens_details: { cached_tokens: 20 }, output_tokens: 3 } })
+  }) })
+  const disabled = gw.add("disabled")
+  gw.store.updateAccount(disabled.id, { enabled: false })
+  // Ensure configured default (a) runs first even when it was imported after b.
+  const entries = Object.fromEntries(["b", "a", "c", "d", "e", "f"].map((id) => [id, gw.add(id)]))
+  gw.store.updateAccount(entries.a.id, { isDefault: true })
+  const started = Date.now()
+  const send = () => gw.post("/responses", payload, { "x-codex-service-tier": "fast" })
+  const res = await send()
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get("x-failed"), null)
+  assert.equal((await res.json()).usage.input_tokens, 80)
+  assert.deepEqual(calls, ["a", "b", "c", "d", "e", "f"])
+  assert.deepEqual(cancelled, ["a", "b", "c", "e"])
+  const { stats, accounts } = await gw.stats()
+  assert.equal(stats.totalRequests, 1)
+  assert.equal(stats.successRequests, 1)
+  assert.equal(stats.errorRequests, 0)
+  assert.equal(stats.byModel[payload.model].requests, 1)
+  assert.equal(stats.failoverCount, 5)
+  assert.equal(stats.recent[0].accountId, entries.f.id)
+  assert.equal(stats.recent[0].failoverCount, 5)
+  assert.ok(stats.recent[0].requestId)
+  assert.ok(stats.errorLogs.every((entry) => entry.requestId === stats.recent[0].requestId))
+  assert.equal(stats.cacheHitRate, 0.25)
+  assert.deepEqual(stats.errorLogs.map((e) => [e.accountLabel, e.status, e.failoverToAccountLabel]), [
+    ["e", 504, "f"], ["d", 503, "e"], ["c", 502, "d"], ["b", 429, "c"], ["a", 401, "b"],
+  ])
+  for (const [label, status] of Object.entries(codes)) {
+    const a = accounts.find((acct) => acct.label === label)
+    assert.equal(a.stats.totalRequests, 1)
+    assert.equal(a.stats.errorRequests, 1)
+    assert.equal(a.cooldown.status, status)
+    const duration = status === 401 ? 300_000 : status === 429 ? 60_000 : 30_000
+    assert.ok(a.cooldown.until >= started + duration && a.cooldown.until <= Date.now() + duration)
+  }
+  assert.equal(accounts.find((a) => a.label === "f").stats.inputTokens, 80)
+  assert.equal(accounts.find((a) => a.id === disabled.id).stats.totalRequests, 0)
+  assert.equal(new GatewayStateStore(gw.statePath).state.stats.failoverCount, 5)
+  calls.length = 0
+  await (await send()).json()
+  assert.deepEqual(calls, ["f"])
+  assert.equal((await gw.stats()).stats.failoverCount, 5)
+})
+
+test("exhaustion preserves the last upstream error, observes cooldown and restores default priority after expiry", async (t) => {
+  const calls = []
+  let recovered = false
+  const gw = await gateway(t, { pluginFactory: plugin((id) => {
+    calls.push(id)
+    if (recovered) return Response.json({ id })
+    return id === "first" ? failure(503) : Response.json({ error: { code: "quota", message: "last account limited" } }, {
+      status: 429, headers: { "Retry-After": "11" },
+    })
+  }) })
+  gw.add("first")
+  const second = gw.add("second")
+  const request = () => gw.post("/v1/responses", payload)
+  const last = await request()
+  assert.equal(last.status, 429)
+  assert.equal(last.headers.get("retry-after"), "11")
+  assert.equal((await last.json()).error.code, "quota")
+  const waiting = await request()
+  assert.equal(waiting.status, 503)
+  assert.ok(Number(waiting.headers.get("retry-after")) > 0)
+  assert.equal((await waiting.json()).error.code, "accounts_cooling_down")
+  assert.deepEqual(calls, ["first", "second"])
+  const { stats } = await gw.stats()
+  assert.equal(stats.totalRequests, 2)
+  assert.equal(stats.errorRequests, 2)
+  assert.equal(stats.failoverCount, 1)
+  assert.equal(stats.errorLogs.find((e) => e.errorCode === "quota").accountId, second.id)
+  recovered = true
+  // Exercise the exact expiry boundary without waiting 30 seconds or creating a cooldown timer.
+  const now = Date.now
+  const first = (await gw.stats()).accounts.find((a) => a.label === "first")
+  try {
+    Date.now = () => first.cooldown.until
+    assert.deepEqual(await (await request()).json(), { id: "first" })
+  } finally { Date.now = now }
+  assert.deepEqual(calls, ["first", "second", "first"])
+})
+
+test("dedicated keys and explicit selectors keep their single account even during cooldown or a spoofed selector", async (t) => {
+  const calls = []
+  const gw = await gateway(t, { pluginFactory: plugin((id) => {
+    calls.push(id)
+    return id === "first" ? failure(401) : Response.json({ id })
+  }) })
+  const first = gw.add("first"), second = gw.add("second")
+  assert.equal((await (await gw.post("/responses", payload)).json()).id, "second")
+  for (const headers of [
+    { "x-api-key": first.callerKey, "x-account-id": second.id },
+    { "x-account-id": first.id },
+  ]) {
+    const failed = await gw.post("/responses", payload, headers)
+    assert.equal(failed.status, 401)
+    assert.equal((await failed.json()).error.message, "fixture 401")
+  }
+  assert.equal((await gw.post("/responses", payload, { "x-account-id": "missing" })).status, 404)
+  gw.store.updateAccount(first.id, { enabled: false })
+  assert.equal((await gw.post("/responses", payload, { "x-api-key": first.callerKey })).status, 403)
+  assert.deepEqual(calls, ["first", "second", "first", "first"])
+  assert.equal((await gw.stats()).stats.failoverCount, 1)
+})
+
+test("other HTTP errors bypass failover and leave default route eligible", async (t) => {
+  const calls = []
+  let status
+  const gw = await gateway(t, { pluginFactory: plugin((id) => { calls.push(id); return failure(status) }) })
+  gw.add("primary"); gw.add("secondary")
+  for (status of [400, 403, 404, 409, 500]) {
+    const res = await gw.post("/responses", payload)
+    assert.equal(res.status, status)
+    await res.json()
+  }
+  const { stats, accounts } = await gw.stats()
+  assert.deepEqual(calls, Array(5).fill("primary"))
+  assert.equal(stats.failoverCount, 0)
+  assert.equal(stats.errorRequests, 5)
+  assert.ok(accounts.every((a) => a.cooldown === null))
+})
+
+test("non-streaming errors after visible output and committed SSE errors never replay on another account", async (t) => {
+  const calls = []
+  const mock = makeMockAsbFetch()
+  const gw = await gateway(t, { fetchImpl: async (url, init) => {
+    const { method } = JSON.parse(init.body)
+    const account = new Headers(init.headers).get("chatgpt-account-id")
+    if (method === RPC_METHODS.ADD_USER_MESSAGE) calls.push(account)
+    if (method !== RPC_METHODS.ATTACH) return mock.fetchImpl(url, init)
+    const frames = [
+      { itemAgentMessageDelta: { params: { turnId: "turn-1", delta: "visible reply" } } },
+      { turnCompleted: { params: { turn: { id: "turn-1", error: { message: "overloaded", code: "SERVER_OVERLOADED" } } } } },
+    ]
+    return new Response(frames.map((notification) => JSON.stringify({ result: { notification } }) + "\n").join(""), {
+      headers: { "content-type": "application/x-ndjson" },
+    })
+  } })
+  gw.add("first"); gw.add("second")
+  gw.store.updateOptions({ warm_thread_pool: false })
+  const jsonRes = await gw.post("/v1/responses", payload)
+  assert.equal(jsonRes.status, 503)
+  assert.match((await jsonRes.json()).error.message, /overloaded/)
+  const streamRes = await gw.post("/v1/responses", { ...payload, stream: true })
+  assert.equal(streamRes.status, 200)
+  const stream = await streamRes.text()
+  assert.match(stream, /visible reply/)
+  assert.match(stream, /overloaded/)
+  assert.deepEqual(calls, ["first", "first"])
+  const { stats, accounts } = await gw.stats()
+  assert.equal(stats.failoverCount, 0)
+  assert.equal(stats.ttftSamples, 2)
+  assert.equal(stats.errorRequests, 2)
+  assert.ok(accounts.every((a) => a.cooldown === null))
+})
+
+test("both stats endpoints require admin credentials, report the same live counters and support reset", async (t) => {
+  let manager
+  const gw = await gateway(t, { pluginFactory: async ({ sessionManager }) => {
+    manager = sessionManager
+    return { auth: {} }
+  } })
+  const a = gw.add("primary")
+  const metrics = { hotAttachHits: 7, convHotAttachHits: 3, standbyHits: 6, standbyHotAttachHits: 2, convReuseHits: 5,
+    overflowRecoveries: 4, ttftTotalMs: 90, ttftSamples: 2 }
+  Object.assign(manager.metrics, metrics)
+  const login = await gw.post("/ui/login", { apiKey: adminKey })
+  const cookie = login.headers.get("set-cookie").split(";")[0]
+  await login.json()
+  for (const url of ["/admin/stats", "/api/stats"]) {
+    assert.equal((await gw.get(url, "")).status, 401)
+    assert.equal((await gw.get(url, a.callerKey)).status, 403)
+    const session = await fetch(gw.base + url, { headers: { cookie } })
+    assert.equal(session.status, 200)
+    const data = await session.json()
+    for (const [k, v] of Object.entries(metrics)) assert.equal(data.stats[k], v)
+    assert.equal(data.stats.avgTtftMs, 45)
+    assert.equal(data.stats.cacheHitRate, 0)
+    assert.deepEqual(data, await (await gw.get(url)).json())
+  }
+  assert.equal((await gw.post("/admin/stats/reset", {})).status, 200)
+  const { stats } = await gw.stats()
+  for (const key of [...Object.keys(metrics), "avgTtftMs", "cacheHitRate"]) assert.equal(stats[key], 0)
+})
+
+test("real plugin fails over on preflight, counts measured usage on large replies, and scopes sessions to each server", async (t) => {
+  const mock = makeMockAsbFetch({ replyChunks: ["x".repeat(1024 * 1024 + 128)] })
+  const contexts = [], calls = []
+  const opts = {
+    pluginFactory: async (params) => { contexts.push(params.sessionManager); return CodexAeonPlugin(params) },
+    fetchImpl: async (url, init) => {
+      const id = new Headers(init.headers).get("chatgpt-account-id")
+      if (JSON.parse(init.body).method === RPC_METHODS.PREWARM) {
+        calls.push(id)
+        if (id === "bad") return failure(401)
+      }
+      return mock.fetchImpl(url, init)
+    },
+  }
+  const gw = await gateway(t, opts)
+  gw.add("bad"); gw.add("good")
+  gw.store.updateOptions({ warm_thread_pool: false })
+  const res = await gw.post("/v1/responses", payload)
+  assert.equal(res.status, 200)
+  assert.ok((await res.json()).output_text.length > 1024 * 1024)
+  assert.deepEqual(calls, ["bad", "good"])
+  const manager = contexts[0]
+  assert.equal(new Set(contexts).size, 3)
+  assert.ok(contexts.every((m) => m.metrics === manager.metrics))
+  const { stats } = await gw.stats()
+  assert.equal(stats.inputTokens, 100)
+  assert.equal(stats.cacheHitRate, 0.2)
+  assert.equal(stats.ttftSamples, 1)
+  assert.equal(stats.avgTtftMs, stats.ttftTotalMs)
+  assert.equal(stats.failoverCount, 1)
+  const other = await gateway(t, opts)
+  const otherManager = contexts.at(-1)
+  assert.notEqual(otherManager, manager)
+  assert.equal((await other.stats()).stats.ttftSamples, 0)
+  await gw.close()
+  assert.ok(contexts.slice(0, 3).every((m) => m.lifetime.signal.aborted))
+  assert.equal(otherManager.lifetime.signal.aborted, false)
+})
+
+test("cache hit rate excludes projected usage from both JSON and SSE replies", async (t) => {
+  const estimates = { metadata: { usage_estimated: true }, usage: { input_tokens: 900, output_tokens: 100 } }
+  const gw = await gateway(t, { pluginFactory: plugin((_id, init) => {
+    const { stream, input } = JSON.parse(init.body)
+    if (stream) return new Response(`data: ${JSON.stringify({ response: estimates })}\n\n`, { headers: { "content-type": "text/event-stream" } })
+    if (input === "estimated") return Response.json(estimates)
+    return Response.json({ usage: { input_tokens: 10, input_tokens_details: { cached_tokens: 6 } } })
+  }) })
+  gw.add("account")
+  for (const opts of [{}, { input: "estimated" }, { stream: true }]) await (await gw.post("/responses", { ...payload, ...opts })).text()
+  const { stats } = await gw.stats()
+  assert.equal(stats.successRequests, 3)
+  assert.equal(stats.inputTokens, 10)
+  assert.equal(stats.cachedInputTokens, 6)
+  assert.equal(stats.cacheHitRate, 0.6)
+})
+
+
+test("dedicated keys with the same upstream account cannot check out each other's conversation", async (t) => {
+  const mock = makeMockAsbFetch()
+  const gw = await gateway(t, { fetchImpl: mock.fetchImpl })
+  const first = gw.add("same"), second = gw.add("same")
+  gw.store.updateOptions({ warm_thread_pool: false })
+  const ask = (key, input) => gw.post("/v1/responses", { input }, { "x-api-key": key }).then((r) => r.json())
+  const firstReply = await ask(first.callerKey, "private question")
+  assert.equal(firstReply.output_text, "PONG")
+  const history = [{ role: "user", content: "private question" }, { role: "assistant", content: "PONG" }, { role: "user", content: "again" }]
+  assert.equal((await ask(second.callerKey, history)).output_text, "PONG")
+  assert.equal((await gw.stats()).stats.convReuseHits, 0)
+  assert.equal((await ask(first.callerKey, history)).output_text, "PONG")
+  assert.equal((await gw.stats()).stats.convReuseHits, 1)
+  const threads = mock.calls.filter((c) => c.method === RPC_METHODS.ADD_USER_MESSAGE).map((c) => c.request.threadId)
+  assert.deepEqual(threads, ["thread-aeon-child-1", "thread-aeon-child-2", "thread-aeon-child-1"])
+})
+
+test("a UI session may fail over on its default route while an explicit selection stays pinned", async (t) => {
+  const calls = []
+  const gw = await gateway(t, { pluginFactory: plugin((id) => {
+    calls.push(id)
+    return id === "primary" ? failure(503) : Response.json({ id })
+  }) })
+  const primary = gw.add("primary")
+  gw.add("secondary")
+  const login = await gw.post("/ui/login", { apiKey: adminKey })
+  const cookie = login.headers.get("set-cookie").split(";")[0]
+  const { csrfToken } = await login.json()
+  const request = (headers) => fetch(gw.base + "/v1/responses", {
+    method: "POST", headers: { cookie, "x-csrf-token": csrfToken, ...headers }, body: JSON.stringify(payload),
+  })
+  assert.equal((await (await request({})).json()).id, "secondary")
+  const pinned = await request({ "x-account-id": primary.id })
+  assert.equal(pinned.status, 503)
+  await pinned.json()
+  const { stats } = await gw.stats()
+  assert.deepEqual(calls, ["primary", "secondary", "primary"])
+  assert.ok(stats.errorLogs.every((entry) => entry.keySource === "ui-session"))
+  assert.equal(stats.failoverCount, 1)
+})
+
+test("late failures neither shorten a longer cooldown nor penalize replacement credentials", async (t) => {
+  const gates = new Map()
+  const gw = await gateway(t, { pluginFactory: async () => ({ auth: {
+    import: async () => [{ type: "success", access: "new", metadata: { accountId: "primary" } }],
+    loader: async (getAuth) => ({ fetch: async (_url, init) => {
+      const auth = await getAuth()
+      const id = auth.metadata.accountId
+      if (auth.access === "new" || id === "backup") return Response.json({ id })
+      const { input } = JSON.parse(init.body)
+      const gate = gates.get(input)
+      gate.started.resolve()
+      return failure(await gate.release.promise)
+    } }),
+  } }) })
+  const primary = gw.add("primary")
+  gw.add("backup")
+  const launch = async (input) => {
+    const gate = { started: Promise.withResolvers(), release: Promise.withResolvers() }
+    gates.set(input, gate)
+    const response = gw.post("/responses", { ...payload, input }).then((r) => r.json())
+    await Promise.race([
+      gate.started.promise,
+      response.then(() => { throw new Error(`Request ${input} finished before reaching its upstream account`) }),
+    ])
+    return { release: async (status) => { gate.release.resolve(status); assert.equal((await response).id, "backup") } }
+  }
+  const expired = await launch("expired"), busy = await launch("busy"), stale = await launch("stale")
+  await expired.release(401)
+  await busy.release(503)
+  const health = async () => (await gw.stats()).accounts.find((a) => a.id === primary.id).cooldown
+  assert.equal((await health()).status, 401)
+  const updated = await gw.post("/admin/accounts/import", { accountId: primary.id, authJson: { access_token: "new" } })
+  assert.equal(updated.status, 200)
+  await updated.json()
+  await stale.release(401)
+  assert.equal(await health(), null)
+  assert.equal((await (await gw.post("/responses", payload)).json()).id, "primary")
+})
+
+test("default-route failover replays an incremental Responses chain only for default callers", async (t) => {
+  const mock = makeMockAsbFetch({ replyChunks: ["first answer"] })
+  let reject = false
+  const gw = await gateway(t, { fetchImpl: (url, init) => {
+    const { method } = JSON.parse(init.body)
+    if (reject && method === RPC_METHODS.ATTACH && new Headers(init.headers).get("chatgpt-account-id") === "a") return failure(401)
+    return mock.fetchImpl(url, init)
+  } })
+  gw.add("a"); const b = gw.add("b")
+  gw.store.updateOptions({ warm_thread_pool: false })
+  const first = await (await gw.post("/responses", { input: "initial goal" })).json()
+  const body = { previous_response_id: first.id, input: "continue" }
+  const asks = () => mock.calls.filter((c) => c.method === RPC_METHODS.ADD_USER_MESSAGE).at(-1).request.input.values[0].text.text
+  await (await gw.post("/responses", body, { "x-api-key": b.callerKey })).json()
+  assert.equal(asks(), "continue")
+  reject = true
+  const continued = await (await gw.post("/responses", body)).json()
+  assert.equal(continued.output_text, "first answer")
+  assert.match(asks(), /initial goal[\s\S]*first answer[\s\S]*continue/)
+  assert.equal((await gw.stats()).stats.failoverCount, 1)
+})

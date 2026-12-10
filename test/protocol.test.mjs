@@ -291,3 +291,49 @@ test("parseResponsesRequest extracts additional_tools -> namespace -> custom fro
   assert.equal(resolved.kind, "custom")
   assert.equal(resolved.customInput, "cat 源码位置.txt")
 })
+
+for (const protocol of ["responses", "chat"]) {
+  test(`${protocol} keeps only static instructions in the fingerprint and preserves ordered notes and call IDs`, () => {
+    const chat = protocol === "chat"
+    const parse = (messages) => (chat ? parseChatRequest : parseResponsesRequest)({
+      instructions: "top", system: [{ type: "text", text: "global" }], [chat ? "messages" : "input"]: messages,
+    })
+    const prefix = [
+      { role: "system", content: "static system" }, { role: "developer", content: "static dev" },
+      { role: "user", content: "start" },
+    ]
+    const calls = chat ? [{ role: "assistant", tool_calls: [
+      { id: "a", function: { name: "first", arguments: "{}" } },
+      { id: "b", function: { name: "second", arguments: "{}" } },
+    ] }] : [
+      { type: "function_call", call_id: "a", name: "first", arguments: "{}" },
+      { type: "custom_tool_call", call_id: "b", name: "second", input: "value" },
+    ]
+    const output = (id, value) => chat
+      ? { role: "tool", tool_call_id: id, content: value }
+      : { type: "function_call_output", call_id: id, output: value }
+    const blocks = [{ type: "input_image", image_url: "https://example.invalid/image" }]
+    const messages = [...prefix, ...calls, output("a", "first result"),
+      { role: "developer", content: "note A" }, { type: "reasoning" }, output("b", blocks),
+      { type: "item_reference" }, { role: "system", content: [{ type: "input_text", text: "note B" }] },
+      { type: "additional_tools" }]
+    const parsed = parse(messages)
+    assert.equal(parsed.configFingerprint, parse(prefix).configFingerprint)
+    assert.notEqual(parsed.configFingerprint, parse(prefix.slice(1)).configFingerprint)
+    assert.equal(parsed.baseInstructions, "top\n\nglobal\n\nstatic system")
+    assert.equal(parsed.developerInstructions, "static dev")
+    assert.deepEqual(parsed.toolResults, [
+      { callId: "a", content: "first result", isError: false },
+      { callId: "b", content: [...blocks, { type: "text", text: "\n\nnote A\nnote B" }], isError: false },
+    ])
+    assert.equal(blocks.length, 1)
+    assert.match(parsed.inputItems[0].text.text, /call_id=a[\s\S]*call_id=b[\s\S]*Developer:\nnote A[\s\S]*System:\nnote B/)
+    assert.deepEqual(parse([...messages, { role: "user", content: "new question" }]).toolResults, [])
+    const history = [...prefix, { role: "assistant", content: "done" }]
+    const notes = [{ role: "developer", content: "tick" }, { role: "system", content: "context" }]
+    const next = parse([...history, ...notes, { role: "user", content: "next" }])
+    assert.equal(next.conversationPrefixHash, parse([...history, ...notes]).conversationPrefixHash)
+    assert.ok(next.conversationPrefixHash)
+    assert.equal(next.latestInputItems[0].text.text, "Developer:\ntick\n\nSystem:\ncontext\n\nUser:\nnext")
+  })
+}

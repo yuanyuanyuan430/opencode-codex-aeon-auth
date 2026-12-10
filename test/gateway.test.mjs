@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
+import net from "node:net"
 import path from "node:path"
 import test from "node:test"
 import { createGatewayServer, GatewayStateStore, maskEmail, maskSecret, sanitizeErrorMessage } from "../gateway.mjs"
@@ -11,10 +12,10 @@ function makeFakeJwt(payload) {
   return `${h}.${p}.sig`
 }
 
-async function withServer({ pluginFactory, apiKey = "ocae_test_secret_key_1234567890" } = {}, fn) {
+async function withServer({ pluginFactory, bodyTimeoutMs, upstreamTimeoutMs, fetchImpl, apiKey = "ocae_test_secret_key_1234567890" } = {}, fn) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ocae-gw-test-"))
   const statePath = path.join(tmpDir, "gateway-state.json")
-  const { server, store } = await createGatewayServer({ statePath, apiKey, pluginFactory })
+  const { server, store } = await createGatewayServer({ statePath, apiKey, pluginFactory, bodyTimeoutMs, upstreamTimeoutMs, fetchImpl, allowLocalFallback: false })
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
   const { port } = server.address()
   const baseUrl = `http://127.0.0.1:${port}`
@@ -38,11 +39,13 @@ test("GatewayStateStore generates strong API key, masks PII, and persists option
     assert.ok(key.startsWith("ocae_") && key.length >= 40)
     assert.ok(!maskSecret(key).includes(key))
     assert.equal(maskEmail("alice@example.com"), "al***@example.com")
+    assert.equal(store.getOption("ultrafast_mode", false), false)
     assert.equal(store.getOption("fast_mode", false), false)
 
-    store.updateOptions({ fast_mode: true, ultra_effort: true, unknown_key: "ignored" })
+    store.updateOptions({ ultrafast_mode: true, fast_mode: true, ultra_effort: true, unknown_key: "ignored" })
     const reloaded = new GatewayStateStore(statePath)
     assert.equal(reloaded.getApiKey(), key)
+    assert.equal(reloaded.getOption("ultrafast_mode", false), true)
     assert.equal(reloaded.getOption("fast_mode", false), true)
     assert.equal(reloaded.getOption("ultra_effort", false), true)
     assert.equal(reloaded.getOption("unknown_key", "missing"), "missing")
@@ -62,6 +65,7 @@ test("Gateway serves hardened Web UI, enforces method allow-list, and validates 
     assert.equal(uiRes.headers.get("cache-control"), "no-store")
     const html = await uiRes.text()
     assert.match(html, /Codex Aeon 网关控制台/)
+    assert.match(html, /id="opt-ultrafast-mode"/)
 
     const jsRes = await fetch(`${baseUrl}/ui/app.js`)
     assert.equal(jsRes.status, 200)
@@ -88,10 +92,11 @@ test("Gateway serves hardened Web UI, enforces method allow-list, and validates 
         Authorization: `Bearer ${apiKey}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ fast_mode: true }),
+      body: JSON.stringify({ ultrafast_mode: true, fast_mode: true }),
     })
     assert.equal(optsRes.status, 200)
     const optsJson = await optsRes.json()
+    assert.equal(optsJson.options.ultrafast_mode, true)
     assert.equal(optsJson.options.fast_mode, true)
   })
 })
@@ -652,5 +657,107 @@ test("Gateway records sanitized error logs (JSON + SSE + disabled account) up to
       headers: { Authorization: `Bearer ${apiKey}` },
     }).then((r) => r.json())
     assert.equal(afterReset.count, 0)
+  })
+})
+
+test("gateway sends 413 for declared and chunked oversized bodies and 408 for a stalled upload", async () => {
+  await withServer({ bodyTimeoutMs: 80 }, async ({ baseUrl }) => {
+    const upload = (framing, data) => new Promise((resolve, reject) => {
+      const socket = net.createConnection(Number(new URL(baseUrl).port), "127.0.0.1", () => {
+        socket.write(`POST /ui/login HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n${framing}\r\n\r\n${data}`)
+      })
+      socket.once("error", reject)
+      socket.on("data", (chunk) => {
+        const status = /^HTTP\/1\.1 (\d+)/.exec(chunk.toString())?.[1]
+        if (status) { resolve(Number(status)); socket.destroy() }
+      })
+    })
+    assert.equal(await upload("Content-Length: 65536", "x".repeat(65536)), 413)
+    assert.equal(await upload("Transfer-Encoding: chunked", "5000\r\n" + "x".repeat(20480) + "\r\n0\r\n\r\n"), 413)
+    assert.equal(await upload("Content-Length: 16", "{"), 408)
+  })
+})
+
+test("gateway upstream deadlines, early disconnects and SSE disconnects propagate to loader.fetch", async () => {
+  let started, aborted
+  const pluginFactory = async () => ({ auth: {
+    loader: async () => ({
+      async fetch(_url, { signal, body }) {
+        const { stream } = JSON.parse(body.toString())
+        started.resolve()
+        signal.addEventListener("abort", () => aborted.resolve(), { once: true })
+        if (!stream) {
+          await aborted.promise
+          throw signal.reason
+        }
+        return new Response(new ReadableStream({
+          start(ctrl) { ctrl.enqueue(new TextEncoder().encode(": open\n\n")) },
+        }), { headers: { "content-type": "text/event-stream" } })
+      },
+    }),
+  } })
+  await withServer({ pluginFactory, upstreamTimeoutMs: 250 }, async ({ baseUrl, apiKey }) => {
+    const headers = { "X-Api-Key": apiKey, "Content-Type": "application/json" }
+    for (const mode of ["deadline", "disconnect", "sse"]) {
+      started = Promise.withResolvers()
+      aborted = Promise.withResolvers()
+      const body = JSON.stringify({ stream: mode === "sse" })
+      if (mode === "deadline") {
+        const res = await fetch(baseUrl + "/v1/responses", { method: "POST", headers, body })
+        assert.equal(res.status, 504)
+        await res.text()
+      } else {
+        const socket = net.createConnection(Number(new URL(baseUrl).port), "127.0.0.1")
+        const received = Promise.withResolvers()
+        socket.once("data", received.resolve)
+        socket.write(`POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: ${apiKey}\r\nContent-Length: ${body.length}\r\n\r\n${body}`)
+        await started.promise
+        if (mode === "sse") await received.promise
+        socket.destroy()
+      }
+      let timeout
+      try {
+        await Promise.race([aborted.promise, new Promise((_, reject) => {
+          timeout = setTimeout(() => reject(new Error(`upstream signal was not aborted on ${mode}`)), 1500)
+        })])
+      } finally { clearTimeout(timeout) }
+    }
+  })
+})
+
+test("real gateway plugin honors account routing, Ultrafast options and caller overrides on the ASB wire", async () => {
+  const { makeMockAsbFetch } = await import("./helpers.mjs")
+  const { RPC_METHODS } = await import("../lib/constants.mjs")
+  const mock = makeMockAsbFetch()
+  const accounts = []
+  const upstream = async (url, init) => {
+    if (JSON.parse(init.body).method === RPC_METHODS.ADD_USER_MESSAGE) {
+      accounts.push(new Headers(init.headers).get("chatgpt-account-id"))
+    }
+    return mock.fetchImpl(url, init)
+  }
+  await withServer({ fetchImpl: upstream }, async ({ baseUrl, store, apiKey }) => {
+    const entries = ["first", "second"].map((id) => store.upsertAccount({
+      label: id, auth: { access: "fixture", accountId: id + "@example.invalid", metadata: { accountId: id } },
+    }))
+    store.updateOptions({ ultrafast_mode: true, ultra_effort: true, warm_thread_pool: false, reasoning_summary: false })
+    for (const [i, acct] of entries.entries()) {
+      const res = await fetch(baseUrl + "/v1/responses", {
+        method: "POST", headers: {
+          "x-api-key": acct.callerKey, "x-account-id": entries[1 - i].id,
+          ...(i ? { "x-codex-service-tier": "fast" } : {}),
+        },
+        body: JSON.stringify({ input: "hello", model: "gpt-6.2-sol" }),
+      })
+      assert.equal(res.status, 200)
+      assert.equal((await res.json()).output_text, "PONG")
+    }
+    const admissions = mock.calls.filter((c) => c.method === RPC_METHODS.ADD_USER_MESSAGE)
+    assert.deepEqual(accounts, ["first", "second"])
+    assert.deepEqual(admissions.map((c) => c.request.serviceTier.string), ["ultrafast", "fast"])
+    assert.ok(admissions.every((c) => c.request.effort === "ultra" && c.request.summary === undefined))
+    for (const entry of entries) store.updateAccount(entry.id, { enabled: false })
+    const denied = await fetch(baseUrl + "/v1/models", { headers: { "x-api-key": apiKey } })
+    assert.equal(denied.status, 403)
   })
 })

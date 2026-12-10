@@ -106,9 +106,18 @@ test("Borrowed local Codex auth never burns external rotating refresh_token, and
       },
       { allowLocalFallback: false, fetchImpl: spyFetch },
     )
-    assert.equal(resolvedLocal.accessToken, localJwt)
+    assert.ok(resolvedLocal.accessToken === localJwt)
     assert.equal(resolvedLocal.refreshToken, "")
     assert.equal(resolvedLocal.refreshed, false)
+    assert.equal(refreshCalls, 0)
+
+    // A newer login at the same path may belong to a different account.
+    const pinned = await resolveUpstreamCredential({
+      type: "oauth", access: "fixture-stored", expires: 1,
+      metadata: { source: "codex-cli", authPath, accountId: "another-account" },
+    }, { allowLocalFallback: false, fetchImpl: spyFetch })
+    assert.ok(pinned.accessToken === "fixture-stored")
+    assert.equal(pinned.accountId, "another-account")
     assert.equal(refreshCalls, 0)
 
     // 2. Concurrent owned OAuth refreshes with same refresh_token coalesce into 1 upstream call

@@ -1,7 +1,18 @@
 import * as opencodeV1 from "../opencode.mjs"
 import test from "node:test"
 import assert from "node:assert/strict"
-import { normalizeServiceTier, resolveUpstreamModel, VIRTUAL_IMAGE_MODELS, NPM_CHAT, NPM_RESPONSES } from "../lib/constants.mjs"
+import {
+  getModelSupportedServiceTiers,
+  modelSupportsServiceTier,
+  normalizeServiceTier,
+  resolveDefaultServiceTier,
+  resolveUpstreamModel,
+  RPC_METHODS,
+  VIRTUAL_IMAGE_MODELS,
+  NPM_CHAT,
+  NPM_RESPONSES,
+} from "../lib/constants.mjs"
+import { makeMockAsbFetch } from "./helpers.mjs"
 import { parseResponsesRequest, parseChatRequest, parseAnthropicRequest } from "../lib/translator.mjs"
 import { CodexAeonPlugin, hasUsableCredits, magpieServiceTiers, magpieUsageWindows } from "../index.mjs"
 import opencodeV2 from "../opencode2.mjs"
@@ -51,8 +62,25 @@ test("Package entries match OpenCode 1.x, OpenCode 2.x, and Magpie pure provider
   assert.equal(hooks.auth.provider, "codex-aeon")
   assert.equal(hooks.auth.rotating, true)
   assert.ok(Array.isArray(hooks.auth.methods) && hooks.auth.methods.length === 2)
-  assert.ok(Array.isArray(hooks.auth.options) && hooks.auth.options.length === 4)
-  assert.ok(hooks.auth.options.some((o) => o.key === "fast_mode"))
+  assert.ok(Array.isArray(hooks.auth.options) && hooks.auth.options.length === 5)
+  assert.ok(hooks.auth.options.some((o) => o.key === "ultrafast_mode" && o.placement === "top" && o.default === false))
+  assert.ok(hooks.auth.options.some((o) => o.key === "fast_mode" && o.placement === "top"))
+  // Verify every plugin option adheres strictly to Magpie plugin-host schema limits.
+  for (const o of hooks.auth.options) {
+    assert.match(o.key, /^[a-z0-9_-]{1,40}$/)
+    assert.ok(typeof o.label === "string" && o.label.length > 0 && o.label.length <= 60, `label too long: ${o.key}`)
+    if (o.labels) {
+      for (const [lang, text] of Object.entries(o.labels)) {
+        assert.ok(text.length > 0 && text.length <= 60, `labels.${lang} too long: ${o.key}`)
+      }
+    }
+    if (o.description) assert.ok(o.description.length <= 300, `description too long: ${o.key}`)
+    if (o.descriptions) {
+      for (const [lang, text] of Object.entries(o.descriptions)) {
+        assert.ok(text.length <= 300, `descriptions.${lang} too long: ${o.key}`)
+      }
+    }
+  }
   assert.ok(!hooks.auth.options.some((o) => o.key === "local_proxy"))
 
   const cfg = {}
@@ -63,6 +91,8 @@ test("Package entries match OpenCode 1.x, OpenCode 2.x, and Magpie pure provider
   assert.deepEqual(cfg.provider["codex-aeon"].models["gpt-image-2"].modalities.output, ["image"])
   assert.equal(cfg.provider["codex-aeon"].models["gpt-image-2"].provider.npm, NPM_CHAT)
   assert.equal(cfg.provider["codex-aeon"].models["gpt-6.2-astra"].provider.npm, NPM_RESPONSES)
+  assert.deepEqual(cfg.provider["codex-aeon"].models["gpt-6.2-sol"].serviceTiers, ["priority", "ultrafast"])
+  assert.deepEqual(cfg.provider["codex-aeon"].models["gpt-6.2-astra"].serviceTiers, ["priority"])
 })
 
 test("Magpie sees Codex speed tiers, credits, and site like its built-in subscription", async () => {
@@ -111,4 +141,86 @@ test("usage windows are display-only: a used-up Codex window doesn't bench the A
   })
   assert.deepEqual(both.map((w) => [w.name, w.used, w.aside, w.credits]), [["5h", 12, true, undefined], ["7d", 40, true, undefined]])
   assert.deepEqual(magpieUsageWindows(null), [])
+})
+
+test("resolveDefaultServiceTier applies ultrafast only to supported models and falls back cleanly", () => {
+  assert.deepEqual(getModelSupportedServiceTiers("gpt-6.2-sol"), ["fast", "ultrafast"])
+  assert.deepEqual(getModelSupportedServiceTiers("codex-aeon/gpt-6.2-sol"), ["fast", "ultrafast"])
+  assert.deepEqual(getModelSupportedServiceTiers("gpt-6.2-astra"), ["fast"])
+  assert.deepEqual(getModelSupportedServiceTiers("gpt-image-2"), ["fast"])
+  assert.equal(modelSupportsServiceTier("gpt-6.2-sol", "ultrafast"), true)
+  assert.equal(modelSupportsServiceTier("gpt-6.2-astra", "ultrafast"), false)
+  assert.equal(modelSupportsServiceTier("gpt-future-unknown", "ultrafast"), false)
+  assert.equal(modelSupportsServiceTier("gpt-future-unknown", "fast"), true)
+
+  // Exhaustive 8-state truth table (ultrafastMode x fastMode x supported/unsupported model)
+  assert.equal(resolveDefaultServiceTier({ modelId: "gpt-6.2-sol", ultrafastMode: true, fastMode: true }), "ultrafast")
+  assert.equal(resolveDefaultServiceTier({ modelId: "gpt-6.2-astra", ultrafastMode: true, fastMode: true }), "fast")
+  assert.equal(resolveDefaultServiceTier({ modelId: "gpt-6.2-sol", ultrafastMode: true, fastMode: false }), "ultrafast")
+  assert.equal(resolveDefaultServiceTier({ modelId: "gpt-6.2-astra", ultrafastMode: true, fastMode: false }), null)
+  assert.equal(resolveDefaultServiceTier({ modelId: "gpt-6.2-sol", ultrafastMode: false, fastMode: true }), "fast")
+  assert.equal(resolveDefaultServiceTier({ modelId: "gpt-6.2-astra", ultrafastMode: false, fastMode: true }), "fast")
+  assert.equal(resolveDefaultServiceTier({ modelId: "gpt-6.2-sol", ultrafastMode: false, fastMode: false }), null)
+  assert.equal(resolveDefaultServiceTier({ modelId: "gpt-6.2-astra", ultrafastMode: false, fastMode: false }), null)
+
+  // Live catalog overrides static defaults for newly introduced ultrafast-capable models
+  const live = [{ id: "gpt-7-nova", serviceTiers: ["fast", "ultrafast"] }]
+  assert.equal(resolveDefaultServiceTier({ modelId: "gpt-7-nova", ultrafastMode: true, fastMode: false, liveModels: live }), "ultrafast")
+  assert.equal(resolveDefaultServiceTier({ modelId: "gpt-7-nova", ultrafastMode: true, fastMode: false }), null)
+})
+
+test("CodexAeonPlugin loader.fetch routes ultrafast_mode per model capability and respects explicit caller overrides", async (t) => {
+  const mock = makeMockAsbFetch({ replyChunks: ["OK"] })
+  const optionState = { ultrafast_mode: true, fast_mode: false, warm_thread_pool: false, reasoning_summary: false }
+  const hooks = await CodexAeonPlugin({
+    fetchImpl: mock.fetchImpl,
+    magpie: { option: (_p, k) => optionState[k] },
+  })
+  t.after(() => hooks.dispose())
+  const fakeAuth = { type: "api", key: "tok-test", access: "tok-test", accountId: "acct-uf-test", expires: Date.now() + 3600_000 }
+  const loaded = await hooks.auth.loader(async () => fakeAuth)
+
+  const prewarmTiers = () =>
+    mock.calls.filter((c) => c.method === RPC_METHODS.PREWARM).map((c) => ({ model: c.request?.model, tier: c.request?.serviceTier?.string ?? null }))
+
+  // 1. ultrafast_mode=true, fast_mode=false -> gpt-6.2-sol gets ultrafast; gpt-6.2-astra gets default (null)
+  const rSol = await loaded.fetch("https://codex-cloud-backend.chatgpt.com/v1/responses", {
+    method: "POST",
+    body: JSON.stringify({ model: "gpt-6.2-sol", input: "hi-sol-1", stream: false }),
+  })
+  assert.equal(rSol.status, 200)
+  const rAstra1 = await loaded.fetch("https://codex-cloud-backend.chatgpt.com/v1/responses", {
+    method: "POST",
+    body: JSON.stringify({ model: "gpt-6.2-astra", input: "hi-astra-1", stream: false }),
+  })
+  assert.equal(rAstra1.status, 200)
+
+  // 2. ultrafast_mode=true, fast_mode=true -> gpt-6.2-astra falls back to fast (not downgraded)
+  optionState.fast_mode = true
+  const rAstra2 = await loaded.fetch("https://codex-cloud-backend.chatgpt.com/v1/responses", {
+    method: "POST",
+    body: JSON.stringify({ model: "gpt-6.2-astra", input: "hi-astra-2", stream: false }),
+  })
+  assert.equal(rAstra2.status, 200)
+
+  // 3. Explicit service_tier="default" and header override beat ultrafast_mode
+  const rOptOut = await loaded.fetch("https://codex-cloud-backend.chatgpt.com/v1/responses", {
+    method: "POST",
+    body: JSON.stringify({ model: "gpt-6.2-sol", service_tier: "default", input: "hi-optout", stream: false }),
+  })
+  assert.equal(rOptOut.status, 200)
+  const rHeaderFast = await loaded.fetch("https://codex-cloud-backend.chatgpt.com/v1/responses", {
+    method: "POST",
+    headers: { "X-Codex-Service-Tier": "fast" },
+    body: JSON.stringify({ model: "gpt-6.2-sol", input: "hi-hdr-fast", stream: false }),
+  })
+  assert.equal(rHeaderFast.status, 200)
+
+  assert.deepEqual(prewarmTiers(), [
+    { model: "gpt-6.2-sol", tier: "ultrafast" },
+    { model: "gpt-6.2-astra", tier: null },
+    { model: "gpt-6.2-astra", tier: "fast" },
+    { model: "gpt-6.2-sol", tier: null },
+    { model: "gpt-6.2-sol", tier: "fast" },
+  ])
 })
