@@ -13,7 +13,7 @@ import { ReplayCache } from "./lib/aeon/replay-cache.mjs"
 import { AeonChildSessionManager } from "./lib/aeon/session.mjs"
 import { listLiveModels } from "./lib/aeon-client.mjs"
 import { parseCodexAuthText, resolveUpstreamCredential } from "./lib/auth.mjs"
-import { GATEWAY_REQUEST, PROVIDER_ID } from "./lib/constants.mjs"
+import { GATEWAY_REQUEST, MODEL_CAPACITY, PROVIDER_ID, VISIBLE_OUTPUT, isModelCapacityError, stripProviderPrefix } from "./lib/constants.mjs"
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const UI_DIR = path.join(HERE, "ui")
@@ -30,7 +30,13 @@ const MAX_ERROR_LOGS = 100
 const DEFAULT_SETUP_TIMEOUT_MS = 8_000
 const DEFAULT_STATS_FLUSH_MS = 250
 const ACCOUNT_COOLDOWN_MS = { 401: 300_000, 429: 60_000, 502: 30_000, 503: 30_000, 504: 30_000 }
-const VISIBLE_OUTPUT = Symbol.for("codex-aeon.visibleOutput")
+const MODEL_CAPACITY_COOLDOWN_MS = 10_000
+const STICKY_TTL_MS = 30 * 60 * 1000
+const MAX_STICKY_ENTRIES = 1000
+const SESSION_HEADERS = [
+  "session_id", "session-id", "x-session-id", "x-codex-session-id",
+  "x-opencode-session", "conversation_id", "thread-id",
+]
 const SESSION_COUNTERS = [
   "hotAttachHits", "convHotAttachHits", "chainHotAttachHits", "standbyHits", "standbyHotAttachHits", "convReuseHits",
   "overflowRecoveries", "ttftTotalMs", "ttftSamples", "setupTimeouts",
@@ -115,6 +121,82 @@ function parseBoolEnv(name, fallback) {
   if (v === "1" || v === "true" || v === "yes" || v === "on") return true
   if (v === "0" || v === "false" || v === "no" || v === "off") return false
   return fallback
+}
+
+function normalizeModelKey(model) {
+  const raw = String(model || "").trim()
+  if (!raw) return ""
+  return stripProviderPrefix(raw).toLowerCase()
+}
+
+function cleanSessionToken(val) {
+  if (typeof val !== "string") return ""
+  const s = val.trim()
+  return s && s.length <= 256 ? s : ""
+}
+
+function extractSessionKey(req, parsedBody) {
+  const fromBody = cleanSessionToken(parsedBody?.prompt_cache_key)
+    || cleanSessionToken(parsedBody?.client_metadata?.session_id)
+    || cleanSessionToken(parsedBody?.client_metadata?.thread_id)
+    || cleanSessionToken(parsedBody?.metadata?.user_id)
+  if (fromBody) return fromBody
+  const headers = req?.headers
+  if (headers && typeof headers === "object") {
+    for (const name of SESSION_HEADERS) {
+      const hit = cleanSessionToken(headers[name])
+      if (hit) return hit
+    }
+  }
+  return ""
+}
+
+function extractTrailingToolCallIds(parsedBody) {
+  const ids = []
+  if (!parsedBody || typeof parsedBody !== "object") return ids
+  if (Array.isArray(parsedBody.input)) {
+    for (let i = parsedBody.input.length - 1; i >= 0; i--) {
+      const item = parsedBody.input[i]
+      if (!item || typeof item !== "object") continue
+      if ((item.type === "function_call_output" || item.type === "custom_tool_call_output") && typeof item.call_id === "string" && item.call_id.trim()) {
+        ids.push(item.call_id.trim())
+      } else if (ids.length > 0) {
+        break
+      }
+    }
+  } else if (Array.isArray(parsedBody.messages)) {
+    for (let i = parsedBody.messages.length - 1; i >= 0; i--) {
+      const msg = parsedBody.messages[i]
+      if (!msg || typeof msg !== "object") continue
+      if (msg.role === "tool" && typeof msg.tool_call_id === "string" && msg.tool_call_id.trim()) {
+        ids.push(msg.tool_call_id.trim())
+      } else if (msg.role === "user" && Array.isArray(msg.content)) {
+        for (let j = msg.content.length - 1; j >= 0; j--) {
+          const blk = msg.content[j]
+          if (blk?.type === "tool_result" && typeof blk.tool_use_id === "string" && blk.tool_use_id.trim()) {
+            ids.push(blk.tool_use_id.trim())
+          }
+        }
+        break
+      } else {
+        break
+      }
+    }
+  }
+  return ids
+}
+
+function setBoundedSticky(map, key, account, maxSize) {
+  if (!key || !account) return
+  const now = Date.now()
+  map.delete(key)
+  map.set(key, { account, updatedAt: now })
+  if (map.size > maxSize) {
+    for (const [k, v] of map) {
+      if (now - v.updatedAt > STICKY_TTL_MS || map.size > maxSize) map.delete(k)
+      if (map.size <= maxSize) break
+    }
+  }
 }
 
 function emptyAccountStats() {
@@ -1123,9 +1205,61 @@ export async function createGatewayServer({
   const sessionManager = new AeonChildSessionManager()
   const defaultResponseHistory = new ReplayCache(sessionManager.maxChains)
   const accountHealth = new WeakMap()
+  const modelCooldowns = new WeakMap()
+  const stickyBySessionKey = new Map()
+  const stickyByResponseId = new Map()
+  const stickyByToolCallId = new Map()
+  const inFlightByAccount = new WeakMap()
+  const getInFlight = (account) => (account ? (inFlightByAccount.get(account) || 0) : 0)
   const getCooldown = (account) => {
     const health = accountHealth.get(account)
     return health?.until > Date.now() ? health : null
+  }
+  const getModelCooldowns = (account) => {
+    const map = modelCooldowns.get(account)
+    if (!map || map.size === 0) return {}
+    const now = Date.now()
+    const active = {}
+    for (const [m, entry] of map) {
+      if (entry.until > now) active[m] = { status: entry.status, until: entry.until, reason: entry.reason }
+      else map.delete(m)
+    }
+    return active
+  }
+  const getEffectiveCooldown = (account, normModel) => {
+    const now = Date.now()
+    const acctCd = accountHealth.get(account)
+    const acctActive = acctCd?.until > now ? acctCd : null
+    if (!normModel) return acctActive
+    const map = modelCooldowns.get(account)
+    const mCd = map?.get(normModel)
+    const modelActive = mCd?.until > now ? mCd : null
+    if (mCd && !modelActive) map.delete(normModel)
+    if (acctActive && modelActive) return acctActive.until >= modelActive.until ? acctActive : modelActive
+    return acctActive || modelActive
+  }
+  const isAccountUsable = (account) => Boolean(account && account.enabled && store.getAccountById(account.id) === account)
+  const lookupSticky = (map, key) => {
+    if (!key) return null
+    const entry = map.get(key)
+    if (!entry) return null
+    const now = Date.now()
+    if (now - entry.updatedAt > STICKY_TTL_MS || !isAccountUsable(entry.account)) {
+      map.delete(key)
+      return null
+    }
+    // LRU touch
+    map.delete(key)
+    entry.updatedAt = now
+    map.set(key, entry)
+    return entry.account
+  }
+  const purgeStickyForAccount = (accountId) => {
+    for (const map of [stickyBySessionKey, stickyByResponseId, stickyByToolCallId]) {
+      for (const [k, v] of map) {
+        if (v.account?.id === accountId) map.delete(k)
+      }
+    }
   }
   const loginLimiter = new SlidingWindowRateLimiter(LOGIN_RATE_LIMIT)
   const apiLimiter = new SlidingWindowRateLimiter(API_RATE_LIMIT)
@@ -1221,7 +1355,12 @@ export async function createGatewayServer({
   const invalidateAccountCache = (accountId) => {
     accountContexts.get(accountId)?.sessions.destroy()
     accountContexts.delete(accountId)
-    accountHealth.delete(store.getAccountById(accountId))
+    const acct = store.getAccountById(accountId)
+    if (acct) {
+      accountHealth.delete(acct)
+      modelCooldowns.delete(acct)
+    }
+    purgeStickyForAccount(accountId)
     fallbackLoader = null
   }
 
@@ -1412,7 +1551,7 @@ export async function createGatewayServer({
 
       if (method === "GET" && pathname === "/admin/accounts") {
         const list = store.listAccounts().map((a) => ({
-          ...summarizeAccount(a, store.state.defaultAccountId), cooldown: getCooldown(a),
+          ...summarizeAccount(a, store.state.defaultAccountId), cooldown: getCooldown(a), modelCooldowns: getModelCooldowns(a),
         }))
         return sendJson(res, 200, {
           ok: true,
@@ -1526,6 +1665,7 @@ export async function createGatewayServer({
           isDefault: a.id === store.state.defaultAccountId,
           callerKeyMasked: maskSecret(a.callerKey),
           cooldown: getCooldown(a),
+          modelCooldowns: getModelCooldowns(a),
           stats: { ...a.stats },
         }))
         return sendJson(res, 200, {
@@ -1725,13 +1865,21 @@ export async function createGatewayServer({
       const startTime = performance.now()
       const bodyBuf = method === "GET" ? Buffer.alloc(0) : await readBody(MAX_BODY_BYTES)
       let reqModel = ""
+      let normModel = ""
       let previousResponseId, parsedBody
+      let sessionKey = ""
+      let toolCallIds = []
       if (method === "POST" && bodyBuf.length > 0) {
         try {
           parsedBody = JSON.parse(bodyBuf.toString("utf8"))
           reqModel = String(parsedBody?.model || "")
+          normModel = normalizeModelKey(reqModel)
           if (defaultRoute && targetPath === "/v1/responses" && typeof parsedBody?.previous_response_id === "string") {
             previousResponseId = parsedBody.previous_response_id.trim()
+          }
+          if (defaultRoute) {
+            sessionKey = extractSessionKey(req, parsedBody)
+            toolCallIds = extractTrailingToolCallIds(parsedBody)
           }
           const parsedMeta = summarizeIncomingPayload(targetPath, parsedBody)
           pushDebug(parsedMeta)
@@ -1739,7 +1887,10 @@ export async function createGatewayServer({
         } catch {
           return sendJson(res, 400, { error: { message: "Invalid JSON request body", type: "invalid_request_error" } })
         }
+      } else if (defaultRoute) {
+        sessionKey = extractSessionKey(req, null)
       }
+      const scopedSessionKey = sessionKey ? `${normModel}\0${sessionKey}` : ""
 
       const forwardHeaders = new Headers()
       for (const hName of ["content-type", "accept", "x-codex-service-tier", "anthropic-version"]) {
@@ -1755,11 +1906,33 @@ export async function createGatewayServer({
       // The account list can change while reading an upload.
       if (defaultRoute) routedAccount = store.getDefaultAccount()
       const attempted = new Set()
-      const candidates = defaultRoute && routedAccount
-        ? [routedAccount, ...store.listAccounts().filter((a) => a !== routedAccount)]
-        : []
+      let candidates = []
+      if (defaultRoute && routedAccount) {
+        const baseCandidates = [routedAccount, ...store.listAccounts().filter((a) => a !== routedAccount)]
+        // Prefer the account holding this conversation's live cloud thread / prompt cache:
+        // pending tool call -> previous_response_id -> explicit session/prompt_cache_key.
+        let stickyAccount = null
+        for (const cid of toolCallIds) {
+          stickyAccount = lookupSticky(stickyByToolCallId, cid)
+          if (stickyAccount) break
+        }
+        if (!stickyAccount && previousResponseId) stickyAccount = lookupSticky(stickyByResponseId, previousResponseId)
+        if (!stickyAccount && scopedSessionKey) stickyAccount = lookupSticky(stickyBySessionKey, scopedSessionKey)
+        if (stickyAccount) {
+          candidates = [stickyAccount, ...baseCandidates.filter((a) => a !== stickyAccount)]
+        } else if (scopedSessionKey) {
+          // Spread brand-new concurrent sessions across healthy accounts by least in-flight load,
+          // preserving default-account priority on ties when idle.
+          candidates = baseCandidates
+            .map((a, idx) => ({ a, idx, load: getInFlight(a) }))
+            .sort((x, y) => (x.load - y.load) || (x.idx - y.idx))
+            .map((x) => x.a)
+        } else {
+          candidates = baseCandidates
+        }
+      }
       const nextHealthy = () => candidates.find((a) =>
-        !attempted.has(a.id) && a.enabled && store.getAccountById(a.id) === a && !getCooldown(a))
+        !attempted.has(a.id) && isAccountUsable(a) && !getEffectiveCooldown(a, normModel))
       if (candidates.length) {
         routedAccount = nextHealthy()
         if (!routedAccount) {
@@ -1767,8 +1940,11 @@ export async function createGatewayServer({
           if (!enabled.length) {
             return sendJson(res, 403, { error: { message: "Default account is disabled", type: "permission_error" } })
           }
-          const earliest = enabled.reduce((until, a) => Math.min(until, accountHealth.get(a).until), Infinity)
-          const retryAfter = Math.max(1, Math.ceil((earliest - Date.now()) / 1000))
+          const earliest = enabled.reduce((until, a) => {
+            const cd = getEffectiveCooldown(a, normModel)
+            return cd ? Math.min(until, cd.until) : until
+          }, Infinity)
+          const retryAfter = Number.isFinite(earliest) ? Math.max(1, Math.ceil((earliest - Date.now()) / 1000)) : 1
           const message = "All enabled upstream accounts are cooling down"
           store.recordRequestStats({ ...requestStats, status: 503, error: message, errorCode: "accounts_cooling_down" })
           return sendJson(res, 503, { error: { type: "service_unavailable_error", code: "accounts_cooling_down", message } },
@@ -1782,6 +1958,20 @@ export async function createGatewayServer({
       upstreamTimer.unref?.()
       let webRes, attemptStartedAt, attemptError, attemptErrorCode
       let failoverCount = 0
+      let trackedInFlightAccount = null
+      const acquireInFlight = (acct) => {
+        if (!acct || trackedInFlightAccount === acct) return
+        if (trackedInFlightAccount) {
+          inFlightByAccount.set(trackedInFlightAccount, Math.max(0, getInFlight(trackedInFlightAccount) - 1))
+        }
+        trackedInFlightAccount = acct
+        inFlightByAccount.set(acct, getInFlight(acct) + 1)
+      }
+      const releaseInFlight = () => {
+        if (!trackedInFlightAccount) return
+        inFlightByAccount.set(trackedInFlightAccount, Math.max(0, getInFlight(trackedInFlightAccount) - 1))
+        trackedInFlightAccount = null
+      }
       // Raw translator usage also covers images, large JSON bodies and streams that omit usage on the wire.
       let upstreamUsage
       init[GATEWAY_REQUEST] = {
@@ -1789,117 +1979,154 @@ export async function createGatewayServer({
         parsedBody,
         // Only default-route Responses can carry their history across an account switch.
         priorTurns: defaultResponseHistory.get(previousResponseId)?.replayTurns,
-        onComplete({ usage, responseId, replayTurns }) {
+        onComplete({ usage, responseId, replayTurns, toolCalls }) {
           upstreamUsage = usage?.estimated ? null : usage
+          if (defaultRoute && routedAccount && isAccountUsable(routedAccount)) {
+            if (scopedSessionKey) setBoundedSticky(stickyBySessionKey, scopedSessionKey, routedAccount, MAX_STICKY_ENTRIES)
+            if (responseId) setBoundedSticky(stickyByResponseId, responseId, routedAccount, sessionManager.maxChains)
+            if (Array.isArray(toolCalls)) {
+              for (const tc of toolCalls) {
+                if (typeof tc?.callId === "string" && tc.callId.trim()) {
+                  setBoundedSticky(stickyByToolCallId, tc.callId.trim(), routedAccount, MAX_STICKY_ENTRIES)
+                }
+              }
+            }
+          }
           if (defaultRoute && responseId && replayTurns?.length) {
             defaultResponseHistory.set(responseId, { replayTurns })
           }
         },
       }
       try {
-        while (true) {
-          attemptStartedAt = Date.now()
-          attemptError = ""
-          attemptErrorCode = ""
-          upstreamUsage = undefined
-          routeInfo = {
-            accountId: routedAccount?.id || "", accountLabel: routedAccount?.label || "",
-            keySource: routedAccount ? keySource : "local-fallback",
-          }
-          // Invalidating the account on credential replacement detaches any in-flight health updates.
-          let health = accountHealth.get(routedAccount)
-          if (defaultRoute && routedAccount && !health) {
-            health = { status: 0, until: 0 }
-            accountHealth.set(routedAccount, health)
-          }
-          if (routedAccount) attempted.add(routedAccount.id)
-          // Bound only setup with a healthy alternative. Once admission (or an
-          // existing tool turn) starts, let the chosen model finish unchanged.
-          const alternative = nextHealthy()
-          const watchdog = setupTimeoutMs > 0 && alternative && targetPath !== "/v1/models" ? new AbortController() : null
-          const attemptSignal = watchdog ? AbortSignal.any([reqAbort.signal, watchdog.signal]) : reqAbort.signal
-          let setupTimer
-          const setupDeadline = watchdog && new Promise((_, reject) => {
-            setupTimer = setTimeout(() => {
-              const error = Object.assign(new Error("Upstream setup timed out before admission"), {
-                statusCode: 504, code: "upstream_setup_timeout",
-              })
-              watchdog.abort(error)
-              reject(error)
-            }, setupTimeoutMs)
-            setupTimer.unref?.()
-          })
-          const clearSetup = () => clearTimeout(setupTimer)
-          const attemptInit = { ...init, signal: attemptSignal, [GATEWAY_REQUEST]: {
-            ...init[GATEWAY_REQUEST],
-            onAdmissionStart: clearSetup,
-            onComplete(result) {
-              if (!attemptSignal.aborted) init[GATEWAY_REQUEST].onComplete(result)
-            },
-          } }
-          try {
-            // The plugin checks its signal at the admission boundary. Late
-            // responses from aborted setup attempts never reach the client.
-            const upstream = fetchFromAccount(routedAccount, targetUrl, attemptInit).then((response) => {
-              if (attemptSignal.aborted) {
-                response.body?.cancel().catch(() => {})
-                attemptSignal.throwIfAborted()
-              }
-              return response
-            })
-            webRes = await (setupDeadline ? Promise.race([upstream, setupDeadline]) : upstream)
-          } catch (err) {
-            const reason = attemptSignal.reason || err
-            if (reqAbort.signal.aborted && !reason.statusCode) throw reason
-            const status = errorStatus(reason)
-            if (watchdog?.signal.aborted) {
-              attemptErrorCode = reason.code
-              sessionManager.metrics.setupTimeouts++
+        try {
+          while (true) {
+            attemptStartedAt = Date.now()
+            attemptError = ""
+            attemptErrorCode = ""
+            upstreamUsage = undefined
+            routeInfo = {
+              accountId: routedAccount?.id || "", accountLabel: routedAccount?.label || "",
+              keySource: routedAccount ? keySource : "local-fallback",
             }
-            attemptError = sanitizeErrorMessage(reason.message) || `HTTP ${status}`
-            webRes = Response.json({ error: {
-              message: status >= 500 && !attemptErrorCode ? "Gateway internal error" : attemptError,
-              type: status >= 500 ? "server_error" : "invalid_request_error",
-              ...(attemptErrorCode ? { code: attemptErrorCode } : {}),
-            } }, { status })
-          } finally {
-            clearSetup()
-          }
+            // Invalidating the account on credential replacement detaches any in-flight health updates.
+            let health = accountHealth.get(routedAccount)
+            if (defaultRoute && routedAccount && !health) {
+              health = { status: 0, until: 0 }
+              accountHealth.set(routedAccount, health)
+            }
+            let modelHealthMap = modelCooldowns.get(routedAccount)
+            if (defaultRoute && routedAccount && !modelHealthMap) {
+              modelHealthMap = new Map()
+              modelCooldowns.set(routedAccount, modelHealthMap)
+            }
+            if (routedAccount) {
+              attempted.add(routedAccount.id)
+              acquireInFlight(routedAccount)
+            }
+            // Bound only setup with a healthy alternative. Once admission (or an
+            // existing tool turn) starts, let the chosen model finish unchanged.
+            const alternative = nextHealthy()
+            const watchdog = setupTimeoutMs > 0 && alternative && targetPath !== "/v1/models" ? new AbortController() : null
+            const attemptSignal = watchdog ? AbortSignal.any([reqAbort.signal, watchdog.signal]) : reqAbort.signal
+            let setupTimer
+            const setupDeadline = watchdog && new Promise((_, reject) => {
+              setupTimer = setTimeout(() => {
+                const error = Object.assign(new Error("Upstream setup timed out before admission"), {
+                  statusCode: 504, code: "upstream_setup_timeout",
+                })
+                watchdog.abort(error)
+                reject(error)
+              }, setupTimeoutMs)
+              setupTimer.unref?.()
+            })
+            const clearSetup = () => clearTimeout(setupTimer)
+            const attemptInit = { ...init, signal: attemptSignal, [GATEWAY_REQUEST]: {
+              ...init[GATEWAY_REQUEST],
+              onAdmissionStart: clearSetup,
+              onComplete(result) {
+                if (!attemptSignal.aborted) init[GATEWAY_REQUEST].onComplete(result)
+              },
+            } }
+            try {
+              // The plugin checks its signal at the admission boundary. Late
+              // responses from aborted setup attempts never reach the client.
+              const upstream = fetchFromAccount(routedAccount, targetUrl, attemptInit).then((response) => {
+                if (attemptSignal.aborted) {
+                  response.body?.cancel().catch(() => {})
+                  attemptSignal.throwIfAborted()
+                }
+                return response
+              })
+              webRes = await (setupDeadline ? Promise.race([upstream, setupDeadline]) : upstream)
+            } catch (err) {
+              const reason = attemptSignal.reason || err
+              if (reqAbort.signal.aborted && !reason.statusCode) throw reason
+              const status = errorStatus(reason)
+              if (watchdog?.signal.aborted) {
+                attemptErrorCode = reason.code
+                sessionManager.metrics.setupTimeouts++
+              }
+              attemptError = sanitizeErrorMessage(reason.message) || `HTTP ${status}`
+              webRes = Response.json({ error: {
+                message: status >= 500 && !attemptErrorCode ? "Gateway internal error" : attemptError,
+                type: status >= 500 ? "server_error" : "invalid_request_error",
+                ...(attemptErrorCode ? { code: attemptErrorCode } : {}),
+              } }, { status })
+              if (status === 503 && (reason?.[MODEL_CAPACITY] || isModelCapacityError(reason?.message, reason?.code))) {
+                webRes[MODEL_CAPACITY] = true
+              }
+            } finally {
+              clearSetup()
+            }
 
-          const cooldownMs = ACCOUNT_COOLDOWN_MS[webRes.status]
-          if (!defaultRoute || !routedAccount || !cooldownMs || webRes[VISIBLE_OUTPUT] || reqAbort.signal.aborted) break
-          const until = Date.now() + cooldownMs
-          // A late failure must not penalize newly imported credentials or shorten a longer cooldown.
-          if (until > health.until) {
-            health.status = webRes.status
-            health.until = until
+            const isModelCapacity = webRes.status === 503 && Boolean(webRes[MODEL_CAPACITY]) && Boolean(normModel)
+            const cooldownMs = isModelCapacity ? MODEL_CAPACITY_COOLDOWN_MS : ACCOUNT_COOLDOWN_MS[webRes.status]
+            if (!defaultRoute || !routedAccount || !cooldownMs || webRes[VISIBLE_OUTPUT] || reqAbort.signal.aborted) {
+              if (defaultRoute && routedAccount && webRes.ok && scopedSessionKey && isAccountUsable(routedAccount)) {
+                setBoundedSticky(stickyBySessionKey, scopedSessionKey, routedAccount, MAX_STICKY_ENTRIES)
+              }
+              break
+            }
+            const until = Date.now() + cooldownMs
+            // A late failure must not penalize newly imported credentials or shorten a longer cooldown.
+            if (isModelCapacity) {
+              const existing = modelHealthMap.get(normModel)
+              if (!existing || until > existing.until) {
+                modelHealthMap.set(normModel, { status: 503, until, reason: "model_capacity" })
+              }
+            } else if (until > health.until) {
+              health.status = webRes.status
+              health.until = until
+            }
+            const next = nextHealthy()
+            if (!next) break
+            // Drop the failed body before forwarding any headers. Its producer may still be streaming.
+            webRes.body?.cancel().catch(() => {})
+            store.recordRequestStats({
+              ...requestStats, ...routeInfo, failoverTo: next, status: webRes.status,
+              latencyMs: Date.now() - attemptStartedAt, errorCode: attemptErrorCode,
+              error: attemptError || `HTTP ${webRes.status} ${http.STATUS_CODES[webRes.status]}`,
+            })
+            failoverCount += 1
+            routedAccount = next
           }
-          const next = nextHealthy()
-          if (!next) break
-          // Drop the failed body before forwarding any headers. Its producer may still be streaming.
-          webRes.body?.cancel().catch(() => {})
-          store.recordRequestStats({
-            ...requestStats, ...routeInfo, failoverTo: next, status: webRes.status,
-            latencyMs: Date.now() - attemptStartedAt, errorCode: attemptErrorCode,
-            error: attemptError || `HTTP ${webRes.status} ${http.STATUS_CODES[webRes.status]}`,
-          })
-          failoverCount += 1
-          routedAccount = next
+        } finally {
+          clearTimeout(upstreamTimer)
         }
-      } finally {
-        clearTimeout(upstreamTimer)
-      }
 
-      await pipeWebResponse(webRes, res, {
-        usageKnown: upstreamUsage !== undefined,
-        signal: reqAbort.signal.aborted ? undefined : reqAbort.signal,
-        onFinish: (result) => store.recordRequestStats({
-          ...requestStats, ...routeInfo, ...result, error: attemptError || result.error,
-          errorCode: attemptErrorCode || result.errorCode,
-          usage: upstreamUsage === undefined ? result.usage : upstreamUsage,
-          latencyMs: Date.now() - startedAt, attemptLatencyMs: Date.now() - attemptStartedAt, failoverCount,
-        }),
-      })
+        await pipeWebResponse(webRes, res, {
+          usageKnown: upstreamUsage !== undefined,
+          signal: reqAbort.signal.aborted ? undefined : reqAbort.signal,
+          onFinish: (result) => store.recordRequestStats({
+            ...requestStats, ...routeInfo, ...result, error: attemptError || result.error,
+            errorCode: attemptErrorCode || result.errorCode,
+            usage: upstreamUsage === undefined ? result.usage : upstreamUsage,
+            latencyMs: Date.now() - startedAt, attemptLatencyMs: Date.now() - attemptStartedAt, failoverCount,
+          }),
+        })
+      } finally {
+        releaseInFlight()
+      }
     } catch (err) {
       if (err?.statusCode === 413) {
         if (normalizeGatewayPath(pathname)) {
@@ -1954,6 +2181,9 @@ export async function createGatewayServer({
     for (const context of accountContexts.values()) context.sessions.destroy()
     accountContexts.clear()
     defaultResponseHistory.clear()
+    stickyBySessionKey.clear()
+    stickyByResponseId.clear()
+    stickyByToolCallId.clear()
   })
   return { server, store, plugin: sharedPlugin }
 }

@@ -7,7 +7,7 @@ import { createGatewayServer, GatewayStateStore } from "../gateway.mjs"
 import { CodexAeonPlugin } from "../index.mjs"
 import { executeProtocolRequest, parseChatRequest } from "../lib/translator.mjs"
 import { RPC_METHODS } from "../lib/constants.mjs"
-import { makeMockAsbFetch } from "./helpers.mjs"
+import { makeMockAsbFetch, makeMockToolLoopFetch } from "./helpers.mjs"
 
 const adminKey = "fixture-admin-key"
 const payload = { model: "gpt-6.2-astra", input: "hello" }
@@ -589,4 +589,274 @@ test("native streamed failures preserve the protocol-specific error and the succ
     assert.ok(entry.message.includes(fault))
   }
   assert.equal((await gw.stats()).stats.errorRequests, 3)
+})
+
+test("model-capacity 503 cools only (account, model) for 10s without blocking other models on the same account", async (t) => {
+  const calls = []
+  const threadModels = new Map()
+  const mock = makeMockAsbFetch({ replyChunks: ["OK"] })
+  const gw = await gateway(t, { fetchImpl: async (url, init) => {
+    const body = JSON.parse(init.body)
+    const acct = new Headers(init.headers).get("chatgpt-account-id")
+    if (body.method === RPC_METHODS.PREWARM) {
+      const res = await mock.fetchImpl(url, init)
+      const json = await res.json()
+      threadModels.set(json.thread.id, body.request.model)
+      return Response.json(json)
+    }
+    if (body.method === RPC_METHODS.ADD_USER_MESSAGE) {
+      calls.push([acct, body.request.model])
+    }
+    if (body.method === RPC_METHODS.ATTACH && acct === "a" && threadModels.get(body.request.threadId) === "gpt-6.2-astra") {
+      const frames = [
+        {
+          error: {
+            params: {
+              turnId: "turn-1",
+              willRetry: false,
+              error: {
+                message: "Reconnecting... 1/5",
+                additionalDetails: "Selected model is at capacity. Please try a different model.",
+                codexErrorInfo: { string: "SERVER_OVERLOADED" },
+              },
+            },
+          },
+        },
+      ]
+      return new Response(frames.map((notification) => JSON.stringify({ result: { notification } }) + "\n").join(""), {
+        headers: { "content-type": "application/x-ndjson" },
+      })
+    }
+    return mock.fetchImpl(url, init)
+  } })
+  gw.add("a")
+  gw.add("b")
+  gw.store.updateOptions({ warm_thread_pool: false })
+
+  const started = Date.now()
+  // gpt-6.2-astra hits model capacity on a -> fails over to b.
+  const astraRes = await gw.post("/v1/responses", { model: "gpt-6.2-astra", input: "hi" })
+  assert.equal(astraRes.status, 200)
+  assert.equal((await astraRes.json()).output_text, "OK")
+  assert.deepEqual(calls, [["a", "gpt-6.2-astra"], ["b", "gpt-6.2-astra"]])
+
+  // Account a has NO whole-account cooldown, only a ~10s modelCooldown on gpt-6.2-astra.
+  const { accounts } = await gw.stats()
+  const acctA = accounts.find((x) => x.label === "a")
+  assert.equal(acctA.cooldown, null)
+  assert.equal(acctA.modelCooldowns["gpt-6.2-astra"].status, 503)
+  assert.equal(acctA.modelCooldowns["gpt-6.2-astra"].reason, "model_capacity")
+  assert.ok(
+    acctA.modelCooldowns["gpt-6.2-astra"].until >= started + 10_000
+    && acctA.modelCooldowns["gpt-6.2-astra"].until <= Date.now() + 10_000,
+  )
+
+  // Another model (gpt-6.2-sol) STILL runs immediately on account a!
+  const solRes = await gw.post("/v1/responses", { model: "gpt-6.2-sol", input: "hi sol" })
+  assert.equal(solRes.status, 200)
+  assert.equal((await solRes.json()).output_text, "OK")
+  assert.deepEqual(calls.at(-1), ["a", "gpt-6.2-sol"])
+
+  // Another gpt-6.2-astra call during the 10s window skips a and goes straight to b.
+  const astraRes2 = await gw.post("/v1/responses", { model: "gpt-6.2-astra", input: "hi again" })
+  assert.equal(astraRes2.status, 200)
+  await astraRes2.json()
+  assert.deepEqual(calls.at(-1), ["b", "gpt-6.2-astra"])
+})
+
+test("session-sticky routing keeps multi-turn conversations on their warm account after default recovers and re-pins on failover", async (t) => {
+  const calls = []
+  let failPrimary = true
+  let failBackup = false
+  const gw = await gateway(t, { pluginFactory: plugin((id) => {
+    calls.push(id)
+    if (id === "primary" && failPrimary) return failure(503)
+    if (id === "backup" && failBackup) return failure(503)
+    return Response.json({ id })
+  }) })
+  gw.add("primary")
+  gw.add("backup")
+
+  // Turn 1 of session s1 fails over from primary -> backup and pins (gpt-6.2-astra, s1) -> backup.
+  const r1 = await gw.post("/v1/responses", { ...payload, prompt_cache_key: "sess-1" })
+  assert.equal(r1.status, 200)
+  assert.equal((await r1.json()).id, "backup")
+
+  // Simulate primary's cooldown expiring.
+  failPrimary = false
+  const primaryCd = (await gw.stats()).accounts.find((a) => a.label === "primary").cooldown
+  const realNow = Date.now
+  try {
+    Date.now = () => primaryCd.until + 1
+    // Turn 2 of sess-1 on gpt-6.2-astra stays glued to backup (no cold-thread ping-pong to primary!).
+    const r2 = await gw.post("/v1/responses", { ...payload, prompt_cache_key: "sess-1" })
+    assert.equal((await r2.json()).id, "backup")
+
+    // Different model with same session key uses primary (scoped by model).
+    const rSol = await gw.post("/v1/responses", { model: "gpt-6.2-sol", input: "other model", prompt_cache_key: "sess-1" })
+    assert.equal((await rSol.json()).id, "primary")
+
+    // Session header works identically when prompt_cache_key is absent.
+    const rHdr1 = await gw.post("/v1/responses", payload, { "session-id": "hdr-sess" })
+    assert.equal((await rHdr1.json()).id, "primary")
+
+    // If backup later fails, sess-1 fails over cleanly to primary and re-pins to primary.
+    failBackup = true
+    const r3 = await gw.post("/v1/responses", { ...payload, prompt_cache_key: "sess-1" })
+    assert.equal((await r3.json()).id, "primary")
+    failBackup = false
+    const backupCd = (await gw.stats()).accounts.find((a) => a.label === "backup").cooldown
+    Date.now = () => backupCd.until + 1
+    const r4 = await gw.post("/v1/responses", { ...payload, prompt_cache_key: "sess-1" })
+    assert.equal((await r4.json()).id, "primary")
+  } finally {
+    Date.now = realNow
+  }
+  assert.deepEqual(calls, ["primary", "backup", "backup", "primary", "primary", "backup", "primary", "primary"])
+})
+
+test("tool-call continuations stay pinned to the account holding the parked thread even without prompt_cache_key", async (t) => {
+  const calls = []
+  let failPrimary = true
+  const mock = makeMockToolLoopFetch()
+  const gw = await gateway(t, { fetchImpl: async (url, init) => {
+    const body = JSON.parse(init.body)
+    const acct = new Headers(init.headers).get("chatgpt-account-id")
+    if (body.method === RPC_METHODS.PREWARM && acct === "primary" && failPrimary) {
+      calls.push([acct, "prewarm-fail"])
+      return failure(429)
+    }
+    if (body.method === RPC_METHODS.ADD_USER_MESSAGE || body.method === RPC_METHODS.RESPOND_SERVER_REQUEST) {
+      calls.push([acct, body.method])
+    }
+    return mock.fetchImpl(url, init)
+  } })
+  gw.add("primary")
+  gw.add("backup")
+  gw.store.updateOptions({ warm_thread_pool: false })
+
+  const tools = [
+    { type: "function", name: "write", parameters: { type: "object", properties: { file_path: { type: "string" }, content: { type: "string" } } } },
+    { type: "function", name: "read", parameters: { type: "object", properties: { file_path: { type: "string" } } } },
+  ]
+  // Turn 1 fails over from primary -> backup and parks pending tool calls on backup.
+  const t1 = await (await gw.post("/v1/responses", { model: "gpt-6.2-astra", input: "edit files", tools })).json()
+  const fcs = t1.output.filter((o) => o.type === "function_call")
+  assert.deepEqual(fcs.map((o) => o.call_id), ["exec-call-1", "exec-call-2"])
+
+  // Primary recovers from cooldown before Turn 2 arrives.
+  failPrimary = false
+  const primaryCd = (await gw.stats()).accounts.find((a) => a.label === "primary").cooldown
+  const realNow = Date.now
+  try {
+    Date.now = () => primaryCd.until + 1
+    // Turn 2 sends ONLY function_call_output (no prompt_cache_key, no previous_response_id) -> must route to backup!
+    const t2 = await (await gw.post("/v1/responses", {
+      model: "gpt-6.2-astra",
+      tools,
+      input: [
+        { role: "user", content: "edit files" },
+        { type: "function_call_output", call_id: "exec-call-1", output: "ok" },
+        { type: "function_call_output", call_id: "exec-call-2", output: "ok" },
+      ],
+    })).json()
+    assert.equal(t2.output_text, "DONE_WITH_TOOLS")
+  } finally {
+    Date.now = realNow
+  }
+  // Backup answered both parked tool calls directly via RespondServerRequest (hot attach reused!).
+  assert.equal((await gw.stats()).stats.hotAttachHits, 1)
+  assert.deepEqual(calls, [
+    ["primary", "prewarm-fail"],
+    ["backup", RPC_METHODS.ADD_USER_MESSAGE],
+    ["backup", RPC_METHODS.RESPOND_SERVER_REQUEST],
+    ["backup", RPC_METHODS.RESPOND_SERVER_REQUEST],
+  ])
+})
+
+test("concurrent new sessions spread by least in-flight load while idle requests keep default priority", async (t) => {
+  const gates = new Map()
+  const routed = []
+  const gw = await gateway(t, { pluginFactory: plugin(async (id, init) => {
+    const body = JSON.parse(init.body)
+    routed.push([body.prompt_cache_key, id])
+    const gate = gates.get(body.prompt_cache_key)
+    if (gate) {
+      gate.started.resolve(id)
+      await gate.release.promise
+    }
+    return Response.json({ id })
+  }) })
+  gw.add("primary")
+  gw.add("backup")
+
+  const g1 = { started: Promise.withResolvers(), release: Promise.withResolvers() }
+  const g2 = { started: Promise.withResolvers(), release: Promise.withResolvers() }
+  gates.set("conc-1", g1)
+  gates.set("conc-2", g2)
+
+  // Session 1 starts while idle -> picks default (primary).
+  const p1 = gw.post("/v1/responses", { ...payload, prompt_cache_key: "conc-1" }).then((r) => r.json())
+  assert.equal(await g1.started.promise, "primary")
+
+  // Session 2 arrives concurrently while primary has 1 in-flight -> spreads to backup!
+  const p2 = gw.post("/v1/responses", { ...payload, prompt_cache_key: "conc-2" }).then((r) => r.json())
+  assert.equal(await g2.started.promise, "backup")
+
+  g1.release.resolve()
+  g2.release.resolve()
+  assert.equal((await p1).id, "primary")
+  assert.equal((await p2).id, "backup")
+
+  // Follow-up turns of each session stay pinned to their assigned accounts.
+  gates.clear()
+  assert.equal((await (await gw.post("/v1/responses", { ...payload, prompt_cache_key: "conc-1" })).json()).id, "primary")
+  assert.equal((await (await gw.post("/v1/responses", { ...payload, prompt_cache_key: "conc-2" })).json()).id, "backup")
+
+  // Once idle (all in-flight released to 0), a brand-new session picks default (primary) again.
+  assert.equal((await (await gw.post("/v1/responses", { ...payload, prompt_cache_key: "conc-3" })).json()).id, "primary")
+  assert.deepEqual(routed, [
+    ["conc-1", "primary"],
+    ["conc-2", "backup"],
+    ["conc-1", "primary"],
+    ["conc-2", "backup"],
+    ["conc-3", "primary"],
+  ])
+})
+
+test("credential replacement and disabling clear model cooldowns and sticky pins cleanly", async (t) => {
+  const calls = []
+  let rejectCapacity = true
+  const gw = await gateway(t, { pluginFactory: async () => ({ auth: {
+    import: async () => [{ type: "success", access: "fresh", metadata: { accountId: "primary" } }],
+    loader: async (getAuth) => ({ fetch: async (_url, init) => {
+      const auth = await getAuth()
+      const id = auth.metadata.accountId
+      calls.push(id)
+      if (id === "primary" && auth.access !== "fresh" && rejectCapacity) {
+        throw Object.assign(new Error("Selected model is at capacity. Please try a different model."), { httpStatus: 503 })
+      }
+      return Response.json({ id })
+    } }),
+  } }) })
+  const primary = gw.add("primary")
+  const backup = gw.add("backup")
+
+  // Session pins to backup after primary hits model-capacity 503.
+  assert.equal((await (await gw.post("/v1/responses", { ...payload, prompt_cache_key: "s-inv" })).json()).id, "backup")
+  const before = (await gw.stats()).accounts.find((a) => a.id === primary.id)
+  assert.ok(before.modelCooldowns["gpt-6.2-astra"])
+
+  // Replacing primary's credentials clears its model cooldown.
+  rejectCapacity = false
+  const imp = await gw.post("/admin/accounts/import", { accountId: primary.id, authJson: { access_token: "fresh" } })
+  assert.equal(imp.status, 200)
+  await imp.json()
+  const after = (await gw.stats()).accounts.find((a) => a.id === primary.id)
+  assert.deepEqual(after.modelCooldowns, {})
+
+  // Disabling backup unpins s-inv cleanly and routes to healthy primary.
+  gw.store.updateAccount(backup.id, { enabled: false })
+  assert.equal((await (await gw.post("/v1/responses", { ...payload, prompt_cache_key: "s-inv" })).json()).id, "primary")
+  assert.deepEqual(calls, ["primary", "backup", "primary"])
 })
