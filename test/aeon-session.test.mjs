@@ -139,12 +139,12 @@ test("Cached threads (convThreads, standby, previousResponseId) recover from Att
     assert.notEqual(attachments[1].request.threadId, "th-dead-standby")
   }
 
-  // 2. previousResponseId chain returns 400 unknown thread on Attach -> deletes stale chain and falls back to fresh Prewarm
+  // 2. previousResponseId chain returns 400 unknown thread on Attach -> retires stale chain and replays the exact history
   {
     const dead = new Set(["th-dead-chain"])
     const { fetchImpl } = makeFetchWithDeadThreads(dead)
     const mgr = testSessions(t)
-    mgr.saveChain("resp_stale", "th-dead-chain", "gpt-6.2-astra", cred.accountId)
+    mgr.saveChain("resp_stale", "th-dead-chain", "gpt-6.2-astra", cred.accountId, [{ role: "user", text: "original question" }])
     const req = parseResponsesRequest({
       model: "gpt-6.2-astra",
       previous_response_id: "resp_stale",
@@ -154,7 +154,7 @@ test("Cached threads (convThreads, standby, previousResponseId) recover from Att
     const res = await executeProtocolRequest(req, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
     assert.equal(res.status, 200)
     assert.equal((await res.json()).output_text, "RECOVERED")
-    assert.equal(mgr.getChain("resp_stale", cred.accountId), null)
+    assert.equal(mgr.getChain("resp_stale", cred.accountId).retired, true)
   }
 
   // 3. convThreads returns 400 thread not found on Attach -> drops stale entry and falls back to fresh Prewarm

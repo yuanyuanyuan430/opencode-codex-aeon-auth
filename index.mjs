@@ -539,7 +539,7 @@ export async function CodexAeonPlugin({ client, magpie, directory, allowLocalFal
 
             const onComplete = request?.onComplete
             if (/\/images\/generations\/?$/i.test(pathname)) {
-              return executeImagesRequest(body, liveCred, { warmPool, signal, defaults, sessionManager, fetchImpl, onComplete, startTime })
+              return executeImagesRequest(body, liveCred, { warmPool, signal, defaults, sessionManager, fetchImpl, onComplete, startTime, onAdmissionStart: request?.onAdmissionStart })
             }
 
             let parsed
@@ -557,6 +557,7 @@ export async function CodexAeonPlugin({ client, magpie, directory, allowLocalFal
               onComplete,
               startTime,
               replayHistory: request?.priorTurns,
+              onAdmissionStart: request?.onAdmissionStart,
               fetchImpl,
               signal,
             })

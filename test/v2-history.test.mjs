@@ -160,3 +160,17 @@ test("conversation cache keys distinguish actual image identity, spacing and del
   assert.equal(incremental.conversationPrefixHash, null)
   assert.equal(incremental.latestInputItems, null)
 })
+
+test("text-window compaction preserves attachments attached to omitted older turns", () => {
+  const url = "https://example.invalid/older-multimodal-fixture.png"
+  const turns = [
+    { role: "user", text: "goal" },
+    { role: "user", text: "old text ".repeat(1500), images: [{ image: { image: { url } } }] },
+    ...Array.from({ length: 5 }, (_, i) => ({ role: "assistant", text: `detail ${i} `.repeat(100) })),
+    { role: "user", text: "final question" },
+  ]
+  const [text, image] = formatConversationToInput(turns, { maxTokens: 100 })
+  assert.match(text.text.text, /Earlier conversation history omitted/)
+  assert.doesNotMatch(text.text.text, /old text old text/)
+  assert.equal(image.image.image.url, url)
+})

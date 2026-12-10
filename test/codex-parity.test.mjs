@@ -96,15 +96,14 @@ test("callAsbUnary is bounded by a timeout and listLiveModels caps the catalog s
   await assert.rejects(listLiveModels(cred, { fetchImpl: huge }), /exceeded/)
 })
 
-test("fitImagesToMessageLimit drops the oldest images first and rejects a single oversized image", () => {
+test("an oversized image batch is rejected intact; valid images are not modified", () => {
   const img = (n) => ({ image: { image: { url: `data:image/png;base64,${"A".repeat(n)}` } } })
   const req = { input: { values: [{ text: { text: "hi" } }, img(600), img(600), img(600)] } }
-  const { dropped } = fitImagesToMessageLimit(req, 1000)
-  assert.equal(dropped, 2)
-  assert.ok(req.input.values[1].text.text.includes("image omitted"))
-  assert.ok(req.input.values[2].text.text.includes("image omitted"))
-  assert.ok(req.input.values[3].image)
-
+  const before = structuredClone(req)
+  assert.throws(() => fitImagesToMessageLimit(req, 1000), { httpStatus: 413, code: "IMAGE_TOO_LARGE" })
+  assert.deepEqual(req, before)
+  assert.deepEqual(fitImagesToMessageLimit(req, 3000), { dropped: 0 })
+  assert.deepEqual(req, before)
   assert.throws(() => fitImagesToMessageLimit({ input: { values: [img(5000)] } }, 1500), { httpStatus: 413 })
   // Text-only messages are not subject to the image limit.
   assert.deepEqual(fitImagesToMessageLimit({ input: { values: [{ text: { text: "x".repeat(5000) } }] } }, 1500), { dropped: 0 })

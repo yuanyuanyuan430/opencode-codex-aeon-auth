@@ -202,7 +202,7 @@ test("an incremental previous_response_id retains the goal and prior answer in o
   const messages = mock.calls.filter((call) => call.method === RPC_METHODS.ADD_USER_MESSAGE)
   assert.equal(messages[1].request.input.values[0].text.text, "继续")
   assert.match(messages[2].request.input.values[0].text.text, /核对首轮目标[\s\S]*核对完成[\s\S]*继续/)
-  assert.equal(manager.getChain(initial.id, cred.accountId), null)
+  assert.equal(manager.getChain(initial.id, cred.accountId).retired, true)
   assert.equal(manager.metrics.overflowRecoveries, 1)
 })
 

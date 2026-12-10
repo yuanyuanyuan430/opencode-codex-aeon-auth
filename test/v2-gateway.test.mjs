@@ -390,11 +390,117 @@ test("default-route failover replays an incremental Responses chain only for def
   const first = await (await gw.post("/responses", { input: "initial goal" })).json()
   const body = { previous_response_id: first.id, input: "continue" }
   const asks = () => mock.calls.filter((c) => c.method === RPC_METHODS.ADD_USER_MESSAGE).at(-1).request.input.values[0].text.text
-  await (await gw.post("/responses", body, { "x-api-key": b.callerKey })).json()
-  assert.equal(asks(), "continue")
+  const scoped = await gw.post("/responses", body, { "x-api-key": b.callerKey })
+  assert.equal(scoped.status, 404)
+  assert.equal((await scoped.json()).error.code, "previous_response_not_found")
+  assert.equal(asks(), "initial goal")
   reject = true
   const continued = await (await gw.post("/responses", body)).json()
   assert.equal(continued.output_text, "first answer")
   assert.match(asks(), /initial goal[\s\S]*first answer[\s\S]*continue/)
   assert.equal((await gw.stats()).stats.failoverCount, 1)
+})
+
+test("stalled pre-admission setup fails over without submitting to the first account", async (t) => {
+  const mock = makeMockAsbFetch({ replyChunks: ["same-model answer"] })
+  const admissions = []
+  let stallSignal
+  const release = Promise.withResolvers()
+  const cancelled = Promise.withResolvers()
+  t.after(() => release.resolve())
+  const gw = await gateway(t, { setupTimeoutMs: 70, fetchImpl: async (url, init) => {
+    const { method, request } = JSON.parse(init.body)
+    const account = new Headers(init.headers).get("chatgpt-account-id")
+    if (method === RPC_METHODS.ATTACH && account === "primary") {
+      stallSignal = init.signal
+      // Deliberately ignore abort to exercise the hard deadline and late body cleanup.
+      await release.promise
+      return new Response(new ReadableStream({ cancel() { cancelled.resolve() } }), {
+        headers: { "content-type": "application/x-ndjson" },
+      })
+    }
+    if (method === RPC_METHODS.ADD_USER_MESSAGE) admissions.push([account, request.model, request.effort])
+    return mock.fetchImpl(url, init)
+  } })
+  gw.add("primary")
+  gw.add("backup")
+  gw.store.updateOptions({ warm_thread_pool: false })
+  const res = await gw.post("/responses", { ...payload, stream: true, reasoning: { effort: "high" } })
+  assert.equal(res.status, 200)
+  const stream = await res.text()
+  assert.match(stream, /same-model answer/)
+  assert.match(stream, /response\.completed/)
+  assert.deepEqual(admissions, [["backup", payload.model, "high"]])
+  assert.ok(stallSignal.aborted)
+  release.resolve()
+  await cancelled.promise
+  const { stats } = await gw.stats()
+  assert.equal(stats.failoverCount, 1)
+  assert.equal(stats.setupTimeouts, 1)
+  assert.equal(stats.successRequests, 1)
+  assert.ok(stats.errorLogs.some((x) => x.errorCode === "upstream_setup_timeout" && x.status === 504))
+})
+
+test("an already submitted request keeps its model and account beyond the setup deadline", async (t) => {
+  const mock = makeMockAsbFetch({ replyChunks: ["unchanged"] })
+  const admissions = []
+  const gw = await gateway(t, { setupTimeoutMs: 90, fetchImpl: async (url, init) => {
+    const { method, request } = JSON.parse(init.body)
+    if (method === RPC_METHODS.ADD_USER_MESSAGE) {
+      admissions.push([new Headers(init.headers).get("chatgpt-account-id"), request.model, request.effort])
+      await new Promise((resolve) => setTimeout(resolve, 130))
+      assert.equal(init.signal.aborted, false)
+    }
+    return mock.fetchImpl(url, init)
+  } })
+  gw.add("primary")
+  gw.add("backup")
+  gw.store.updateOptions({ warm_thread_pool: false })
+  const res = await gw.post("/responses", { ...payload, reasoning: { effort: "high" } })
+  assert.equal(res.status, 200)
+  assert.equal((await res.json()).output_text, "unchanged")
+  assert.deepEqual(admissions, [["primary", payload.model, "high"]])
+  const { stats } = await gw.stats()
+  assert.equal(stats.failoverCount, 0)
+  assert.equal(stats.setupTimeouts, 0)
+})
+
+test("batched stats stay immediately visible and flush on graceful close", async (t) => {
+  const gw = await gateway(t, {
+    statsFlushMs: 60_000,
+    pluginFactory: plugin(() => Response.json({ output_text: "OK" })),
+  })
+  gw.add("primary")
+  const storeStats = () => JSON.parse(fs.readFileSync(gw.statePath, "utf8")).stats.totalRequests
+  assert.equal(storeStats(), 0)
+  for (let i = 0; i < 3; i++) {
+    const res = await gw.post("/responses", payload)
+    assert.equal((await res.json()).output_text, "OK")
+  }
+  assert.equal((await gw.stats()).stats.successRequests, 3)
+  assert.equal(storeStats(), 0)
+  await gw.close()
+  assert.equal(storeStats(), 3)
+})
+
+test("a multimodal request above the cloud limit returns 413 without admission or dropping attachments", async (t) => {
+  const mock = makeMockAsbFetch()
+  const gw = await gateway(t, { fetchImpl: mock.fetchImpl })
+  gw.add("primary")
+  gw.add("backup")
+  gw.store.updateOptions({ warm_thread_pool: false })
+  const images = Array.from({ length: 3 }, (_, i) => ({
+    type: "input_image", image_url: `data:image/png;base64,${"ABC"[i].repeat(1_450_000)}`,
+  }))
+  const res = await gw.post("/v1/responses", {
+    ...payload, stream: true,
+    input: [{ role: "user", content: [{ type: "input_text", text: "compare all three" }, ...images] }],
+  })
+  assert.equal(res.status, 413)
+  const { error } = await res.json()
+  assert.equal(error.code, "IMAGE_TOO_LARGE")
+  assert.match(error.message, /split the batch/)
+  assert.ok(!mock.calls.some((c) => [RPC_METHODS.ATTACH, RPC_METHODS.ADD_USER_MESSAGE].includes(c.method)))
+  const { stats } = await gw.stats()
+  assert.equal(stats.failoverCount, 0)
 })

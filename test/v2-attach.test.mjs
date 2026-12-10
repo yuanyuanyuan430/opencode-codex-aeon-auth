@@ -369,3 +369,96 @@ test("an incremental chain cannot borrow a different thread's content-matched re
   assert.deepEqual(methods("th-2"), [ATTACH, ADD_USER_MESSAGE])
   assert.equal(secondReader.signal.aborted, false)
 })
+
+test("simultaneous branches fork from the same reply without importing the other branch", async (t) => {
+  const { manager, fetchImpl, calls, hooks } = fixture(t)
+  const run = async (input, previous_response_id) => {
+    const res = await executeProtocolRequest(parseResponsesRequest({ input, previous_response_id }), cred, {
+      sessionManager: manager, fetchImpl, warmPool: false,
+    })
+    const body = await res.json()
+    assert.equal(res.status, 200, JSON.stringify(body))
+    return body
+  }
+  const a = await run("original")
+  const entered = Promise.withResolvers(), release = Promise.withResolvers()
+  hooks.add = async (threadId, reader, turnId) => {
+    if (threadId !== "th-1") return
+    entered.resolve()
+    await release.promise
+    reply(reader, turnId, "first branch only")
+    return Response.json({ turn: { id: turnId } })
+  }
+  const branch = run("first branch question", a.id)
+  try {
+    await entered.promise
+    await run("second branch question", a.id)
+  } finally {
+    release.resolve()
+  }
+  await branch
+  await run("third branch question", a.id)
+  const submissions = calls.filter((c) => c.method === ADD_USER_MESSAGE)
+  assert.deepEqual(submissions.map((c) => c.request.threadId), ["th-1", "th-1", "th-2", "th-3"])
+  for (const [index, label] of [[2, "second"], [3, "third"]]) {
+    const replay = submissions[index].request.input.values[0].text.text
+    assert.match(replay, /original[\s\S]*answer 1/)
+    assert.match(replay, new RegExp(label + " branch question"))
+    assert.doesNotMatch(replay, /first branch/)
+  }
+  assert.equal(manager.activeThreadIds.size, 0)
+})
+
+test("forked Responses preserve all in-window turns and the original image", async (t) => {
+  const { manager, fetchImpl, calls } = fixture(t)
+  const run = async (input, previous_response_id) => {
+    const res = await executeProtocolRequest(parseResponsesRequest({ input, previous_response_id }), cred, {
+      sessionManager: manager, fetchImpl, warmPool: false,
+    })
+    const body = await res.json()
+    assert.equal(res.status, 200, JSON.stringify(body.error))
+    return body
+  }
+  const url = "https://example.invalid/original-fixture.png"
+  const fullDetail = "x".repeat(5300) + " exact-detail-at-the-end"
+  let previous = await run([{ role: "user", content: [{ type: "input_text", text: fullDetail },
+    { type: "input_image", image_url: url }] }])
+  for (let i = 2; i <= 9; i++) previous = await run(`message-${i}-marker`, previous.id)
+  const latestId = previous.id
+  await run("original branch follow-up", latestId)
+  await run("independent branch", latestId)
+  const add = calls.filter((c) => c.method === ADD_USER_MESSAGE).at(-1).request
+  const wire = JSON.stringify(add.input.values)
+  assert.equal(add.threadId, "th-2")
+  assert.ok(wire.includes(fullDetail))
+  assert.ok(wire.includes(url))
+  for (let i = 2; i <= 9; i++) assert.ok(wire.includes(`message-${i}-marker`))
+  assert.doesNotMatch(wire, /original branch follow-up/)
+  assert.match(wire, /independent branch/)
+})
+
+test("an uncached history may continue live but never creates a partial replay snapshot", async (t) => {
+  const { manager, fetchImpl, streams, calls } = fixture(t, { maxReplayBytes: 1024 })
+  const run = async (input, previous_response_id) => {
+    const res = await executeProtocolRequest(parseResponsesRequest({ input, previous_response_id }), cred, {
+      sessionManager: manager, fetchImpl, warmPool: false,
+    })
+    return { status: res.status, body: await res.json() }
+  }
+  const initial = await run("x".repeat(1500))
+  assert.equal(initial.status, 200)
+  assert.equal(manager.getChain(initial.body.id, cred.accountId).replayTurns, undefined)
+  const next = await run("live suffix", initial.body.id)
+  assert.equal(next.status, 200)
+  assert.equal(manager.getChain(next.body.id, cred.accountId).replayTurns, undefined)
+  // Even while a different branch may be live, the original prefix is gone.
+  const branch = await run("old branch", initial.body.id)
+  assert.equal(branch.status, 404)
+  assert.equal(branch.body.error.code, "previous_response_not_found")
+  // A stale latest chain without replay must also fail instead of sending just the suffix.
+  manager.invalidateThreadChains("th-1", cred.accountId)
+  streams.get("th-1").controller.close()
+  const stale = await run("stale suffix", next.body.id)
+  assert.equal(stale.status, 404)
+  assert.equal(calls.filter((c) => c.method === ADD_USER_MESSAGE).length, 2)
+})

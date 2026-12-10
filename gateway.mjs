@@ -5,8 +5,10 @@ import os from "node:os"
 import path from "node:path"
 import { pipeline } from "node:stream/promises"
 import { Readable } from "node:stream"
+import { StringDecoder } from "node:string_decoder"
 import { fileURLToPath } from "node:url"
 import { CodexAeonPlugin } from "./index.mjs"
+import { ReplayCache } from "./lib/aeon/replay-cache.mjs"
 import { AeonChildSessionManager } from "./lib/aeon/session.mjs"
 import { listLiveModels } from "./lib/aeon-client.mjs"
 import { parseCodexAuthText, resolveUpstreamCredential } from "./lib/auth.mjs"
@@ -24,11 +26,13 @@ const LOGIN_RATE_LIMIT = { windowMs: 60_000, max: 20 }
 const API_RATE_LIMIT = { windowMs: 60_000, max: 300 }
 const MAX_RECENT_STATS = 100
 const MAX_ERROR_LOGS = 100
+const DEFAULT_SETUP_TIMEOUT_MS = 8_000
+const DEFAULT_STATS_FLUSH_MS = 250
 const ACCOUNT_COOLDOWN_MS = { 401: 300_000, 429: 60_000, 502: 30_000, 503: 30_000, 504: 30_000 }
 const VISIBLE_OUTPUT = Symbol.for("codex-aeon.visibleOutput")
 const SESSION_COUNTERS = [
   "hotAttachHits", "convHotAttachHits", "chainHotAttachHits", "standbyHits", "standbyHotAttachHits", "convReuseHits",
-  "overflowRecoveries", "ttftTotalMs", "ttftSamples",
+  "overflowRecoveries", "ttftTotalMs", "ttftSamples", "setupTimeouts",
 ]
 
 const CSP_POLICY = [
@@ -349,9 +353,11 @@ function summarizeIncomingPayload(targetPath, body) {
 }
 
 export class GatewayStateStore {
-  constructor(filePath = defaultStatePath(), { apiKeyOverride = "" } = {}) {
+  constructor(filePath = defaultStatePath(), { apiKeyOverride = "", statsFlushMs = 0 } = {}) {
     this.filePath = path.resolve(filePath)
     this.apiKeyOverride = String(apiKeyOverride || "").trim()
+    this.statsFlushMs = statsFlushMs
+    this.statsTimer = null
     this.state = this._load()
   }
 
@@ -490,6 +496,8 @@ export class GatewayStateStore {
   }
 
   _save(next = this.state) {
+    clearTimeout(this.statsTimer)
+    this.statsTimer = null
     next.updatedAt = new Date().toISOString()
     const serialized = JSON.stringify(next, null, 2)
     const dir = path.dirname(this.filePath)
@@ -643,6 +651,17 @@ export class GatewayStateStore {
     return this.upsertAccount({ auth: authObj, setDefault: true })
   }
 
+  flushStats() {
+    if (this.statsTimer) this._save()
+  }
+
+  _saveStats() {
+    if (!(this.statsFlushMs > 0)) return this._save()
+    if (this.statsTimer) return
+    this.statsTimer = setTimeout(() => this._save(), this.statsFlushMs)
+    this.statsTimer.unref?.()
+  }
+
   getOption(key, fallback) {
     if (key in this.state.options) {
       return this.state.options[key]
@@ -704,7 +723,7 @@ export class GatewayStateStore {
 
   recordErrorLog(details) {
     const entry = this._appendErrorLog(details)
-    this._save()
+    this._saveStats()
     return entry
   }
 
@@ -819,7 +838,7 @@ export class GatewayStateStore {
       }
     }
 
-    this._save()
+    this._saveStats()
   }
 
   resetStats() {
@@ -960,6 +979,7 @@ async function pipeWebResponse(webRes, nodeRes, { onFinish, signal } = {}) {
   const ct = String(webRes.headers.get("content-type") || "").toLowerCase()
   const isSse = ct.includes("text/event-stream")
   const isJson = ct.includes("application/json")
+  const sseDecoder = isSse ? new StringDecoder("utf8") : null
   let sseTail = ""
   let skippingLine = false
   const jsonChunks = []
@@ -1021,7 +1041,7 @@ async function pipeWebResponse(webRes, nodeRes, { onFinish, signal } = {}) {
   readable.on("data", (chunk) => {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     if (isSse) {
-      sseTail += buf.toString("utf8")
+      sseTail += sseDecoder.write(buf)
       let nl
       while ((nl = sseTail.indexOf("\n")) !== -1) {
         const line = sseTail.slice(0, nl).trim()
@@ -1040,7 +1060,10 @@ async function pipeWebResponse(webRes, nodeRes, { onFinish, signal } = {}) {
   })
   try {
     await pipeline(readable, nodeRes, { signal })
-    if (isSse && !skippingLine && sseTail.trim()) processSseLine(sseTail.trim())
+    if (isSse && !skippingLine) {
+      sseTail += sseDecoder.end()
+      if (sseTail.trim()) processSseLine(sseTail.trim())
+    }
   } catch (err) {
     capturedError ||= err?.message || "Response stream closed"
   } finally {
@@ -1084,12 +1107,14 @@ export async function createGatewayServer({
   allowLocalFallback = true,
   bodyTimeoutMs = 60_000,
   upstreamTimeoutMs = 5 * 60_000,
+  setupTimeoutMs = DEFAULT_SETUP_TIMEOUT_MS,
+  statsFlushMs = 0,
   fetchImpl = fetch,
 } = {}) {
-  const store = new GatewayStateStore(statePath, { apiKeyOverride: apiKey })
+  const store = new GatewayStateStore(statePath, { apiKeyOverride: apiKey, statsFlushMs })
   const sessions = new SessionManager()
   const sessionManager = new AeonChildSessionManager()
-  const defaultResponseHistory = new Map()
+  const defaultResponseHistory = new ReplayCache(sessionManager.maxChains)
   const accountHealth = new WeakMap()
   const getCooldown = (account) => {
     const health = accountHealth.get(account)
@@ -1698,7 +1723,9 @@ export async function createGatewayServer({
         try {
           parsedBody = JSON.parse(bodyBuf.toString("utf8"))
           reqModel = String(parsedBody?.model || "")
-          if (defaultRoute && targetPath === "/v1/responses") previousResponseId = parsedBody?.previous_response_id
+          if (defaultRoute && targetPath === "/v1/responses" && typeof parsedBody?.previous_response_id === "string") {
+            previousResponseId = parsedBody.previous_response_id.trim()
+          }
           const parsedMeta = summarizeIncomingPayload(targetPath, parsedBody)
           pushDebug(parsedMeta)
           console.log(`[gateway-meta] ${parsedMeta.path} model=${parsedMeta.model} tools=${parsedMeta.toolCount} names=${parsedMeta.tools.map((t) => t.name || t.type).join(",")}`)
@@ -1746,7 +1773,7 @@ export async function createGatewayServer({
         statusCode: 504,
       })), upstreamTimeoutMs)
       upstreamTimer.unref?.()
-      let webRes, attemptStartedAt, attemptError
+      let webRes, attemptStartedAt, attemptError, attemptErrorCode
       let failoverCount = 0
       // Raw translator usage also covers images, large JSON bodies and streams that omit usage on the wire.
       let upstreamUsage
@@ -1754,12 +1781,11 @@ export async function createGatewayServer({
         startTime,
         parsedBody,
         // Only default-route Responses can carry their history across an account switch.
-        priorTurns: defaultResponseHistory.get(previousResponseId),
+        priorTurns: defaultResponseHistory.get(previousResponseId)?.replayTurns,
         onComplete({ usage, responseId, replayTurns }) {
           upstreamUsage = usage?.estimated ? null : usage
           if (defaultRoute && responseId && replayTurns?.length) {
-            defaultResponseHistory.set(responseId, replayTurns)
-            if (defaultResponseHistory.size > sessionManager.maxChains) defaultResponseHistory.delete(defaultResponseHistory.keys().next().value)
+            defaultResponseHistory.set(responseId, { replayTurns })
           }
         },
       }
@@ -1767,6 +1793,7 @@ export async function createGatewayServer({
         while (true) {
           attemptStartedAt = Date.now()
           attemptError = ""
+          attemptErrorCode = ""
           upstreamUsage = undefined
           routeInfo = {
             accountId: routedAccount?.id || "", accountLabel: routedAccount?.label || "",
@@ -1779,21 +1806,57 @@ export async function createGatewayServer({
             accountHealth.set(routedAccount, health)
           }
           if (routedAccount) attempted.add(routedAccount.id)
+          // Bound only setup with a healthy alternative. Once admission (or an
+          // existing tool turn) starts, let the chosen model finish unchanged.
+          const alternative = nextHealthy()
+          const watchdog = setupTimeoutMs > 0 && alternative && targetPath !== "/v1/models" ? new AbortController() : null
+          const attemptSignal = watchdog ? AbortSignal.any([reqAbort.signal, watchdog.signal]) : reqAbort.signal
+          let setupTimer
+          const setupDeadline = watchdog && new Promise((_, reject) => {
+            setupTimer = setTimeout(() => {
+              const error = Object.assign(new Error("Upstream setup timed out before admission"), {
+                statusCode: 504, code: "upstream_setup_timeout",
+              })
+              watchdog.abort(error)
+              reject(error)
+            }, setupTimeoutMs)
+            setupTimer.unref?.()
+          })
+          const clearSetup = () => clearTimeout(setupTimer)
+          const attemptInit = { ...init, signal: attemptSignal, [GATEWAY_REQUEST]: {
+            ...init[GATEWAY_REQUEST],
+            onAdmissionStart: clearSetup,
+            onComplete(result) {
+              if (!attemptSignal.aborted) init[GATEWAY_REQUEST].onComplete(result)
+            },
+          } }
           try {
-            webRes = await fetchFromAccount(routedAccount, targetUrl, init)
-            if (reqAbort.signal.aborted) {
-              webRes.body?.cancel().catch(() => {})
-              reqAbort.signal.throwIfAborted()
-            }
+            // The plugin checks its signal at the admission boundary. Late
+            // responses from aborted setup attempts never reach the client.
+            const upstream = fetchFromAccount(routedAccount, targetUrl, attemptInit).then((response) => {
+              if (attemptSignal.aborted) {
+                response.body?.cancel().catch(() => {})
+                attemptSignal.throwIfAborted()
+              }
+              return response
+            })
+            webRes = await (setupDeadline ? Promise.race([upstream, setupDeadline]) : upstream)
           } catch (err) {
-            const reason = reqAbort.signal.reason || err
+            const reason = attemptSignal.reason || err
             if (reqAbort.signal.aborted && !reason.statusCode) throw reason
             const status = errorStatus(reason)
+            if (watchdog?.signal.aborted) {
+              attemptErrorCode = reason.code
+              sessionManager.metrics.setupTimeouts++
+            }
             attemptError = sanitizeErrorMessage(reason.message) || `HTTP ${status}`
             webRes = Response.json({ error: {
-              message: status >= 500 ? "Gateway internal error" : attemptError,
+              message: status >= 500 && !attemptErrorCode ? "Gateway internal error" : attemptError,
               type: status >= 500 ? "server_error" : "invalid_request_error",
+              ...(attemptErrorCode ? { code: attemptErrorCode } : {}),
             } }, { status })
+          } finally {
+            clearSetup()
           }
 
           const cooldownMs = ACCOUNT_COOLDOWN_MS[webRes.status]
@@ -1810,7 +1873,7 @@ export async function createGatewayServer({
           webRes.body?.cancel().catch(() => {})
           store.recordRequestStats({
             ...requestStats, ...routeInfo, failoverTo: next, status: webRes.status,
-            latencyMs: Date.now() - attemptStartedAt,
+            latencyMs: Date.now() - attemptStartedAt, errorCode: attemptErrorCode,
             error: attemptError || `HTTP ${webRes.status} ${http.STATUS_CODES[webRes.status]}`,
           })
           failoverCount += 1
@@ -1824,6 +1887,7 @@ export async function createGatewayServer({
         signal: reqAbort.signal.aborted ? undefined : reqAbort.signal,
         onFinish: (result) => store.recordRequestStats({
           ...requestStats, ...routeInfo, ...result, error: attemptError || result.error,
+          errorCode: attemptErrorCode || result.errorCode,
           usage: upstreamUsage === undefined ? result.usage : upstreamUsage,
           latencyMs: Date.now() - startedAt, attemptLatencyMs: Date.now() - attemptStartedAt, failoverCount,
         }),
@@ -1877,6 +1941,7 @@ export async function createGatewayServer({
   })
 
   server.once("close", () => {
+    store.flushStats()
     sessionManager.destroy()
     for (const context of accountContexts.values()) context.sessions.destroy()
     accountContexts.clear()
@@ -1890,9 +1955,11 @@ export async function startGatewayServer({
   port = Number(process.env.GATEWAY_PORT || DEFAULT_PORT),
   statePath,
   apiKey = process.env.GATEWAY_API_KEY || "",
+  setupTimeoutMs = Number(process.env.GATEWAY_SETUP_TIMEOUT_MS ?? DEFAULT_SETUP_TIMEOUT_MS),
+  statsFlushMs = DEFAULT_STATS_FLUSH_MS,
 } = {}) {
   const actualPort = Number.isInteger(port) && port >= 0 && port < 65536 ? port : DEFAULT_PORT
-  const { server, store, plugin } = await createGatewayServer({ statePath, apiKey })
+  const { server, store, plugin } = await createGatewayServer({ statePath, apiKey, setupTimeoutMs, statsFlushMs })
 
   await new Promise((resolve, reject) => {
     const onError = (err) => {
@@ -1920,7 +1987,13 @@ export async function startGatewayServer({
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   startGatewayServer()
-    .then(({ host, port, store }) => {
+    .then(({ host, port, store, stop }) => {
+      const shutdown = () => {
+        store.flushStats()
+        stop().catch(() => { process.exitCode = 1 })
+      }
+      process.once("SIGTERM", shutdown)
+      process.once("SIGINT", shutdown)
       console.log(`[opencode-codex-aeon-auth] HTTP gateway & Web UI listening on http://${host}:${port}`)
       console.log(`[opencode-codex-aeon-auth] State file: ${store.filePath}`)
       console.log(`[opencode-codex-aeon-auth] Admin API key: ${maskSecret(store.getApiKey())}`)

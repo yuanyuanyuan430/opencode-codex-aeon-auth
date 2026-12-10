@@ -7,6 +7,9 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Incremental Responses branches no longer attach to an advanced or already leased thread. Cold recovery retains complete bounded history and reports unavailable snapshots instead of replaying only the most recent turn.
+- Image attachments survive text compaction. If the final upload would exceed the transport budget, reject it intact.
+- The standalone gateway batches statistics writes and uses a setup-only deadline for default account failover before a turn is submitted.
 - New turns are submitted with `StartIfIdle`. Without a mode the backend steered the message into a turn that was still running on a reused thread; a busy thread now fails with HTTP 409 (or falls back to a fresh thread for cached conversations).
 - An Attach stream that ends before `turnCompleted` no longer reports a truncated reply as success. It is reopened once if nothing was relayed yet; otherwise the turn is interrupted and the request fails with HTTP 502.
 - A reused thread with no requested speed tier now clears its tier explicitly instead of keeping the previous one.
@@ -17,7 +20,7 @@ All notable changes to this project are documented here. The format follows
 - Tests split by area under `test/`, with shared mocks in `test/helpers.mjs`.
 
 ### Added
-- Behaviour aligned with openai/codex `cloud-client`: unary RPCs time out after 150 s and the model catalog after 10 s (capped at 1 MiB); Attach must answer within 30 s; transient `AddUserMessage` failures are retried with the same `clientUserMessageId`, which the backend de-duplicates; messages with images are kept under the 4 MiB forwarding limit by dropping the oldest images first (HTTP 413 if one image alone is too large).
+- Behaviour aligned with openai/codex `cloud-client`: unary RPCs time out after 150 s and the model catalog after 10 s (capped at 1 MiB); Attach must answer within 30 s; transient `AddUserMessage` failures are retried with the same `clientUserMessageId`, which the backend de-duplicates; image batches over the 4 MiB forwarding budget return HTTP 413 without dropping attachments.
 - Repository infrastructure: lint (ESLint), CONTRIBUTING, SECURITY, issue and PR templates, Dependabot, CODEOWNERS, and a tag-driven npm release workflow with provenance.
 - Magpie: per-model speed tiers (`priority` / `ultrafast`) and the Codex site link, like Magpie's built-in Codex subscription (#2).
 
