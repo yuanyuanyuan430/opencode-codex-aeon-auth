@@ -1,7 +1,8 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { normalizeToolOutputItems, truncateTextHeadTail } from "../lib/aeon-client.mjs"
-import { parseResponsesRequest, parseChatRequest, parseAnthropicRequest, resolveClientToolCall, extractToolOutputText, computeHistoryCharBudget, formatConversationToInput } from "../lib/translator.mjs"
+import { normalizeDynamicTools,
+  parseResponsesRequest, parseChatRequest, parseAnthropicRequest, resolveClientToolCall, extractToolOutputText, computeHistoryCharBudget, formatConversationToInput } from "../lib/translator.mjs"
 
 test("Responses, Chat, and Anthropic parsers map model, effort, service_tier, instructions, and input", () => {
   const r = parseResponsesRequest(
@@ -337,3 +338,58 @@ for (const protocol of ["responses", "chat"]) {
     assert.equal(next.latestInputItems[0].text.text, "Developer:\ntick\n\nSystem:\ncontext\n\nUser:\nnext")
   })
 }
+
+test("client tool lists suppress cloud built-in image_gen__imagegen unless explicitly requested", () => {
+  // Ganhuo Desktop / deferred tool_search case
+  const deferred = parseResponsesRequest({
+    model: "gpt-6.2-sol",
+    instructions: "Use available tools.",
+    tools: [
+      { type: "function", name: "tool_search", description: "Discover tools", parameters: { type: "object", properties: { query: { type: "string" } } } },
+      { type: "function", name: "bash", description: "Run shell", parameters: { type: "object", properties: { command: { type: "string" } } } },
+    ],
+    input: [{ role: "user", content: "Generate an image of a cat" }],
+  })
+  assert.match(deferred.developerInstructions || "", /CRITICAL CLIENT IMAGE TOOL BOUNDARY/)
+  assert.match(deferred.developerInstructions || "", /ALWAYS call `tool_search` FIRST/)
+  assert.match(deferred.developerInstructions || "", /NEVER call built-in `image_gen__imagegen`/)
+
+  // Explicit client image generation tool case
+  const clientImg = parseResponsesRequest({
+    model: "gpt-6.2-sol",
+    instructions: "Use tools.",
+    tools: [
+      { type: "function", name: "generate_image", description: "Draw image", parameters: { type: "object", properties: { prompt: { type: "string" } } } },
+    ],
+    input: [{ role: "user", content: "Draw a cat" }],
+  })
+  assert.match(clientImg.developerInstructions || "", /ALWAYS call the client's registered tool \(`generate_image`\)/)
+
+  // Namespaced image_gen tool is aliased cleanly
+  const nsImg = normalizeDynamicTools([
+    { type: "namespace", name: "image_gen", tools: [{ type: "function", name: "imagegen", parameters: { type: "object", properties: {} } }] },
+  ])
+  assert.equal(nsImg.dynamicTools[0].namespace.name, "client_image_gen")
+  assert.match(nsImg.toolRenameHint, /client_image_gen\.imagegen/)
+
+  // Explicit OpenAI built-in { type: "image_generation" } keeps server-side image gen enabled
+  const builtinAllowed = parseResponsesRequest({
+    model: "gpt-6.2-sol",
+    instructions: "Draw if asked.",
+    tools: [
+      { type: "image_generation" },
+      { type: "function", name: "bash", description: "Run shell", parameters: { type: "object", properties: {} } },
+    ],
+    input: [{ role: "user", content: "Draw a cat" }],
+  })
+  assert.doesNotMatch(builtinAllowed.developerInstructions || "", /CRITICAL CLIENT IMAGE TOOL BOUNDARY/)
+
+  // Virtual image model gpt-image-2 keeps server-side image gen enabled
+  const virtualImg = parseChatRequest({
+    model: "gpt-image-2",
+    modalities: ["image", "text"],
+    tools: [{ type: "function", function: { name: "bash", parameters: { type: "object", properties: {} } } }],
+    messages: [{ role: "user", content: "A cat" }],
+  })
+  assert.doesNotMatch(virtualImg.developerInstructions || "", /CRITICAL CLIENT IMAGE TOOL BOUNDARY/)
+})
