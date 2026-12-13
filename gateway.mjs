@@ -27,10 +27,20 @@ const LOGIN_RATE_LIMIT = { windowMs: 60_000, max: 20 }
 const API_RATE_LIMIT = { windowMs: 60_000, max: 300 }
 const MAX_RECENT_STATS = 100
 const MAX_ERROR_LOGS = 100
+function positiveEnvMs(name, fallback) {
+  const raw = Number(process.env[name])
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : fallback
+}
 const DEFAULT_SETUP_TIMEOUT_MS = 8_000
 const DEFAULT_STATS_FLUSH_MS = 250
-const ACCOUNT_COOLDOWN_MS = { 401: 300_000, 429: 60_000, 502: 30_000, 503: 30_000, 504: 30_000 }
-const MODEL_CAPACITY_COOLDOWN_MS = 10_000
+const ACCOUNT_COOLDOWN_MS = {
+  401: positiveEnvMs("GATEWAY_COOLDOWN_401_MS", 300_000),
+  429: positiveEnvMs("GATEWAY_COOLDOWN_429_MS", 60_000),
+  502: positiveEnvMs("GATEWAY_COOLDOWN_503_MS", 30_000),
+  503: positiveEnvMs("GATEWAY_COOLDOWN_503_MS", 30_000),
+  504: positiveEnvMs("GATEWAY_COOLDOWN_503_MS", 30_000),
+}
+const MODEL_CAPACITY_COOLDOWN_MS = positiveEnvMs("GATEWAY_COOLDOWN_CAPACITY_MS", 10_000)
 const STICKY_TTL_MS = 30 * 60 * 1000
 const MAX_STICKY_ENTRIES = 1000
 const SESSION_HEADERS = [
@@ -1232,6 +1242,8 @@ export async function createGatewayServer({
   upstreamTimeoutMs = 5 * 60_000,
   setupTimeoutMs = DEFAULT_SETUP_TIMEOUT_MS,
   statsFlushMs = 0,
+  spreadUnpinned = parseBoolEnv(process.env.GATEWAY_SPREAD_UNPINNED, false),
+  softCooldownFallback = parseBoolEnv(process.env.GATEWAY_SOFT_COOLDOWN_FALLBACK, false),
   fetchImpl = fetch,
 } = {}) {
   const store = new GatewayStateStore(statePath, { apiKeyOverride: apiKey, statsFlushMs })
@@ -1988,8 +2000,8 @@ export async function createGatewayServer({
         if (!stickyAccount && scopedSessionKey) stickyAccount = lookupSticky(stickyBySessionKey, scopedSessionKey)
         if (stickyAccount) {
           candidates = [stickyAccount, ...baseCandidates.filter((a) => a !== stickyAccount)]
-        } else if (scopedSessionKey) {
-          // Spread brand-new concurrent sessions across healthy accounts by least in-flight load,
+        } else if (scopedSessionKey || spreadUnpinned) {
+          // Spread concurrent unpinned requests across healthy accounts by least in-flight load,
           // preserving default-account priority on ties when idle.
           candidates = baseCandidates
             .map((a, idx) => ({ a, idx, load: getInFlight(a) }))
@@ -2001,8 +2013,25 @@ export async function createGatewayServer({
       }
       const nextHealthy = () => candidates.find((a) =>
         !attempted.has(a.id) && isAccountUsable(a) && !getEffectiveCooldown(a, normModel))
+      const nextSoftFallback = () => {
+        if (!softCooldownFallback) return undefined
+        const now = Date.now()
+        const soft = []
+        for (let idx = 0; idx < candidates.length; idx++) {
+          const a = candidates[idx]
+          if (attempted.has(a.id) || !isAccountUsable(a)) continue
+          const acctCd = accountHealth.get(a)
+          if (acctCd?.until > now && (acctCd.status === 401 || acctCd.status === 429)) continue
+          const cd = getEffectiveCooldown(a, normModel)
+          if (!cd || cd.status === 401 || cd.status === 429) continue
+          soft.push({ a, idx, load: getInFlight(a), until: cd.until })
+        }
+        if (!soft.length) return undefined
+        soft.sort((x, y) => (x.load - y.load) || (x.until - y.until) || (x.idx - y.idx))
+        return soft[0].a
+      }
       if (candidates.length) {
-        routedAccount = nextHealthy()
+        routedAccount = nextHealthy() || nextSoftFallback()
         if (!routedAccount) {
           const enabled = candidates.filter((a) => a.enabled)
           if (!enabled.length) {

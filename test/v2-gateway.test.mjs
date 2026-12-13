@@ -860,3 +860,84 @@ test("credential replacement and disabling clear model cooldowns and sticky pins
   assert.equal((await (await gw.post("/v1/responses", { ...payload, prompt_cache_key: "s-inv" })).json()).id, "primary")
   assert.deepEqual(calls, ["primary", "backup", "primary"])
 })
+
+test("concurrent unpinned requests without sessionKey spread by least in-flight load", async (t) => {
+  const gates = new Map()
+  const routed = []
+  const gw = await gateway(t, { spreadUnpinned: true, pluginFactory: plugin(async (id, init) => {
+    const { input } = JSON.parse(init.body)
+    routed.push([input, id])
+    const gate = gates.get(input)
+    if (gate) {
+      gate.started.resolve(id)
+      await gate.release.promise
+    }
+    return Response.json({ id })
+  }) })
+  gw.add("primary")
+  gw.add("backup")
+
+  const g1 = { started: Promise.withResolvers(), release: Promise.withResolvers() }
+  const g2 = { started: Promise.withResolvers(), release: Promise.withResolvers() }
+  gates.set("unpinned-1", g1)
+  gates.set("unpinned-2", g2)
+
+  const p1 = gw.post("/v1/responses", { ...payload, input: "unpinned-1" }).then((r) => r.json())
+  assert.equal(await g1.started.promise, "primary")
+
+  const p2 = gw.post("/v1/responses", { ...payload, input: "unpinned-2" }).then((r) => r.json())
+  assert.equal(await g2.started.promise, "backup")
+
+  g1.release.resolve()
+  g2.release.resolve()
+  assert.equal((await p1).id, "primary")
+  assert.equal((await p2).id, "backup")
+
+  gates.clear()
+  assert.equal((await (await gw.post("/v1/responses", { ...payload, input: "unpinned-3" })).json()).id, "primary")
+  assert.deepEqual(routed, [
+    ["unpinned-1", "primary"],
+    ["unpinned-2", "backup"],
+    ["unpinned-3", "primary"],
+  ])
+})
+
+test("softCooldownFallback retries least-loaded soft-503 account without bypassing 429 or 401 cooldowns", async (t) => {
+  const realNow = Date.now
+  let clock = 2_000_000_000_000
+  Date.now = () => clock
+  t.after(() => { Date.now = realNow })
+
+  const calls = []
+  let mode = "seed-503"
+  const gw = await gateway(t, {
+    softCooldownFallback: true,
+    pluginFactory: plugin(async (id) => {
+      calls.push([mode, id])
+      if (mode === "seed-503") return failure(503)
+      if (mode === "seed-hard") return failure(id === "a" ? 401 : 429)
+      return Response.json({ id })
+    }),
+  })
+  gw.add("a")
+  gw.add("b")
+
+  // Put both accounts into 503 cooldown: first request fails 503 after trying both.
+  const seeded = await gw.post("/v1/responses", payload)
+  assert.equal(seeded.status, 503)
+
+  // With both in soft 503 cooldown, softCooldownFallback tries the earliest-expiring 503 account (a) instead of blackholing.
+  mode = "recover"
+  const recovered = await gw.post("/v1/responses", payload)
+  assert.equal(recovered.status, 200)
+  assert.equal((await recovered.json()).id, "a")
+
+  // Now put a in hard 401 cooldown and b in hard 429 cooldown -> softCooldownFallback must NOT bypass 401 or 429.
+  clock += 100_000
+  mode = "seed-hard"
+  const hardFail = await gw.post("/v1/responses", payload)
+  assert.equal(hardFail.status, 429)
+  const blocked = await gw.post("/v1/responses", payload)
+  assert.equal(blocked.status, 503)
+  assert.equal((await blocked.json()).error.code, "accounts_cooling_down")
+})
