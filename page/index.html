@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codex Aeon</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f5f5f7;
+    --text: #1d1d1f;
+    --text-secondary: #6e6e73;
+    --track: rgba(118, 118, 128, 0.16);
+    --accent: #0071e3;
+    --err: #ff3b30;
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --bg: #161618;
+      --text: #f5f5f7;
+      --text-secondary: rgba(235, 235, 245, 0.56);
+      --track: rgba(118, 118, 128, 0.28);
+      --accent: #0a84ff;
+      --err: #ff453a;
+    }
+  }
+  html[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #161618;
+    --text: #f5f5f7;
+    --text-secondary: rgba(235, 235, 245, 0.56);
+    --track: rgba(118, 118, 128, 0.28);
+    --accent: #0a84ff;
+    --err: #ff453a;
+  }
+  html, body { margin: 0; height: 100%; }
+  body {
+    display: grid;
+    place-items: center;
+    background: var(--bg);
+    color: var(--text);
+    font: 13px/1.5 var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  .box { display: flex; flex-direction: column; align-items: center; text-align: center; max-width: 300px; padding: 20px; }
+  .icon { width: 38px; height: 38px; border-radius: 10px; margin-bottom: 12px; }
+  .title { font-size: 14.5px; font-weight: 600; letter-spacing: -0.015em; margin-bottom: 12px; }
+  .bar { width: 144px; height: 3px; border-radius: 999px; background: var(--track); overflow: hidden; margin-bottom: 10px; }
+  .bar i { display: block; height: 100%; width: 24%; border-radius: 999px; background: var(--accent); transition: width .32s ease; }
+  .bar.bad i { background: var(--err); }
+  .msg { font-size: 12px; color: var(--text-secondary); min-height: 1.5em; }
+  .msg.bad { color: var(--err); }
+  .hint { margin-top: 8px; font-size: 11.5px; line-height: 1.5; color: var(--text-secondary); }
+  .actions { margin-top: 14px; display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+  .actions[hidden], .hint[hidden] { display: none; }
+  .btn {
+    height: 30px; padding: 0 13px; border-radius: 8px; border: 1px solid var(--track);
+    background: transparent; color: var(--text); font: 500 12px/1 var(--font-sans);
+    text-decoration: none; display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  }
+  .btn.primary { border-color: transparent; background: var(--accent); color: #fff; }
+</style>
+</head>
+<body>
+  <div class="box">
+    <img class="icon" src="icon.svg" alt="">
+    <div class="title">Codex Aeon 控制台</div>
+    <div class="bar"><i id="bar"></i></div>
+    <span id="msg" class="msg">正在连接本地多号网关…</span>
+    <div id="hint" class="hint" hidden></div>
+    <div class="actions" id="actions" hidden>
+      <button id="retryBtn" class="btn primary" type="button">重试连接</button>
+      <a id="directBtn" class="btn" href="http://127.0.0.1:14327/" target="_blank" rel="noreferrer">浏览器打开</a>
+    </div>
+  </div>
+  <script src="_magpie/bridge.js"></script>
+  <script src="boot.js"></script>
+</body>
+</html>

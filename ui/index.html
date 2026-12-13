@@ -269,6 +269,13 @@
               </span>
             </label>
             <label class="toggle">
+              <input id="opt-max-context" type="checkbox" />
+              <span>
+                <strong>开启最大上下文窗口 (872K / 有效 828K)</strong>
+                <small>在 Prewarm 传入 config.model_context_window=872000，解锁服务端 872K 最大上下文</small>
+              </span>
+            </label>
+            <label class="toggle">
               <input id="opt-ultra-effort" type="checkbox" />
               <span>
                 <strong>默认最高思考等级</strong>
@@ -299,7 +306,7 @@
             <div class="kv"><span>OpenAI Responses</span><code>POST /v1/responses</code></div>
             <div class="kv"><span>OpenAI Chat</span><code>POST /v1/chat/completions</code></div>
             <div class="kv"><span>Anthropic Messages</span><code>POST /v1/messages</code></div>
-            <div class="kv"><span>Images API</span><code>POST /v1/images/generations</code></div>
+            <div class="kv"><span>Images API</span><code>POST /v1/images/generations &amp; /v1/images/edits</code></div>
             <div class="kv"><span>按账号鉴权</span><code>Authorization: Bearer &lt;账号专属 callerKey&gt;</code></div>
           </div>
         </section>

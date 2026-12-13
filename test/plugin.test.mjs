@@ -62,9 +62,10 @@ test("Package entries match OpenCode 1.x, OpenCode 2.x, and Magpie pure provider
   assert.equal(hooks.auth.provider, "codex-aeon")
   assert.equal(hooks.auth.rotating, true)
   assert.ok(Array.isArray(hooks.auth.methods) && hooks.auth.methods.length === 2)
-  assert.ok(Array.isArray(hooks.auth.options) && hooks.auth.options.length === 5)
+  assert.ok(Array.isArray(hooks.auth.options) && hooks.auth.options.length === 6)
   assert.ok(hooks.auth.options.some((o) => o.key === "ultrafast_mode" && o.placement === "top" && o.default === false))
   assert.ok(hooks.auth.options.some((o) => o.key === "fast_mode" && o.placement === "top"))
+  assert.ok(hooks.auth.options.some((o) => o.key === "max_context_window" && o.placement === "top" && o.default === true))
   // Verify every plugin option adheres strictly to Magpie plugin-host schema limits.
   for (const o of hooks.auth.options) {
     assert.match(o.key, /^[a-z0-9_-]{1,40}$/)
@@ -86,7 +87,9 @@ test("Package entries match OpenCode 1.x, OpenCode 2.x, and Magpie pure provider
   const cfg = {}
   await hooks.config(cfg)
   assert.equal(cfg.provider["codex-aeon"].npm, "@ai-sdk/openai")
-  assert.equal(Object.keys(cfg.provider["codex-aeon"].models).length, 9)
+  assert.equal(Object.keys(cfg.provider["codex-aeon"].models).length, 10)
+  assert.equal(cfg.provider["codex-aeon"].models["gpt-6.3-astra"].name, "Codex Aeon · GPT-6.3-Astra")
+  assert.deepEqual(cfg.provider["codex-aeon"].models["gpt-6.3-astra"].variants.persistent, { reasoningEffort: "persistent" })
   assert.equal(cfg.provider["codex-aeon"].models["gpt-6.2-astra"].name, "Codex Aeon · GPT-6.2-Astra")
   assert.deepEqual(cfg.provider["codex-aeon"].models["gpt-image-2"].modalities.output, ["image"])
   assert.equal(cfg.provider["codex-aeon"].models["gpt-image-2"].provider.npm, NPM_CHAT)

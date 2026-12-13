@@ -12,9 +12,13 @@
     "README.md",
     "CHANGELOG.md",
     "index.mjs",
+    "gateway.mjs",
     "opencode.mjs",
     "opencode2.mjs",
-    "lib"
+    "lib",
+    "page",
+    "panel",
+    "ui"
   ],
   "publishConfig": {
     "access": "public"
@@ -36,6 +40,52 @@
     "aeon_child"
   ],
   "license": "MIT",
+  "magpie": {
+    "name": "Codex Aeon",
+    "summary": {
+      "en": "Enhanced Codex Aeon provider & multi-account gateway (gpt-6.3-astra, 872K context, hot Attach reuse, parallel tool replies, direct Codex Images, sticky multi-account pool).",
+      "zh": "Codex Aeon 增强版渠道与多号网关：支持 gpt-6.3-astra、persistent、872K 上下文、热流复用、并发工具回传、直连原生生图与多号粘性池。"
+    },
+    "page": {
+      "title": "Codex Aeon",
+      "titles": {
+        "en": "Codex Aeon",
+        "zh": "Codex Aeon"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "service": {
+        "port": 14327,
+        "option": "port"
+      },
+      "keepAlive": true
+    },
+    "panels": [
+      {
+        "slot": "provider",
+        "title": "Codex Aeon Gateway",
+        "titles": {
+          "en": "Codex Aeon Gateway",
+          "zh": "Codex Aeon 多号网关"
+        },
+        "file": "panel/index.html"
+      }
+    ],
+    "actions": [
+      {
+        "id": "open-console",
+        "menu": "provider",
+        "title": "Codex Aeon Console",
+        "titles": {
+          "en": "Open Codex Aeon Console",
+          "zh": "打开 Codex Aeon 控制台"
+        }
+      }
+    ],
+    "options": {
+      "port": 14327
+    }
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/hacksynth/opencode-codex-aeon-auth.git"

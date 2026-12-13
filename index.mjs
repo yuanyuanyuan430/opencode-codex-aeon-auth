@@ -1,6 +1,7 @@
 import {
   DEFAULT_MODELS,
   ICON_DATA_URI,
+  MAX_MODEL_CONTEXT_WINDOW,
   NPM_ANTHROPIC,
   NPM_CHAT,
   NPM_RESPONSES,
@@ -109,8 +110,13 @@ export function magpieUsageWindows(rl) {
   return windows
 }
 
-function toConfigModel(m) {
-  const variants = Object.fromEntries((m.efforts || ["low", "medium", "high", "xhigh", "max"]).map((e) => [e, {}]))
+function reasoningVariants(m) {
+  const efforts = m.efforts || ["low", "medium", "high", "xhigh", "max"]
+  return Object.fromEntries(efforts.map((e) => [e, e === "ultra" || e === "persistent" ? { reasoningEffort: e } : {}]))
+}
+
+function toConfigModel(m, { maxContextWindow = false } = {}) {
+  const variants = reasoningVariants(m)
   return {
     id: m.id,
     name: m.name,
@@ -119,7 +125,7 @@ function toConfigModel(m) {
     tool_call: true,
     temperature: false,
     limit: {
-      context: m.context || 272000,
+      context: maxContextWindow ? (m.maxContext || MAX_MODEL_CONTEXT_WINDOW) : (m.context || 272000),
       output: m.output || 128000,
     },
     modalities: {
@@ -139,8 +145,8 @@ function toConfigModel(m) {
   }
 }
 
-function toRuntimeModel(m) {
-  const variants = Object.fromEntries((m.efforts || ["low", "medium", "high", "xhigh", "max"]).map((e) => [e, {}]))
+function toRuntimeModel(m, { maxContextWindow = false } = {}) {
+  const variants = reasoningVariants(m)
   return {
     id: m.id,
     providerID: PROVIDER_ID,
@@ -155,7 +161,7 @@ function toRuntimeModel(m) {
     options: {},
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
     limit: {
-      context: m.context || 272000,
+      context: maxContextWindow ? (m.maxContext || MAX_MODEL_CONTEXT_WINDOW) : (m.context || 272000),
       output: m.output || 128000,
     },
     capabilities: {
@@ -209,7 +215,7 @@ async function importLocalCodexSignIn({ signal } = {}) {
     method: "auto",
     async callback() {
       const authPath = defaultCodexAuthPath()
-      const local = readLocalCodexAuth(authPath)
+      const local = readLocalCodexAuth(authPath, { source: "codex-cli" }) || readLocalCodexAuth(authPath)
       if (!local) {
         return { type: "failed", error: `Not found: ${authPath}. Please sign in to Codex Desktop / CLI first.` }
       }
@@ -231,6 +237,8 @@ async function importLocalCodexSignIn({ signal } = {}) {
           accountId: local.accountId,
           email: local.email,
           plan: local.plan,
+          userId: local.userId || "",
+          isFedramp: Boolean(local.isFedramp),
           idToken: local.idToken,
           source: local.source === "magpie-codex" ? "magpie-codex" : "codex-cli",
           authPath,
@@ -261,6 +269,8 @@ export async function CodexAeonPlugin({ client, magpie, directory, allowLocalFal
             accountId: cred.accountId || md.accountId || "",
             email: cred.email || md.email || "",
             plan: cred.plan || md.plan || "",
+            userId: cred.userId || md.userId || "",
+            isFedramp: Boolean(cred.isFedramp || md.isFedramp),
             idToken: cred.idToken || md.idToken || "",
           },
         },
@@ -316,6 +326,20 @@ export async function CodexAeonPlugin({ client, magpie, directory, allowLocalFal
           description: "Sends serviceTier='fast' on aeon_child Prewarm and AddUserMessage when the caller does not specify service_tier.",
           descriptions: {
             zh: "调用方未显式传入 service_tier 时，默认以 serviceTier='fast' 发起请求（约 1.5x~2x 生成速度，部分模型会增加配额消耗）。",
+          },
+        },
+        {
+          key: "max_context_window",
+          placement: "top",
+          default: true,
+          label: "Max context window (872K / 828K effective)",
+          labels: {
+            zh: "开启最大上下文窗口 (872K / 有效 828K)",
+            en: "Max context window (872K / 828K effective)",
+          },
+          description: "Sends config.model_context_window=872000 on aeon_child Prewarm to unlock Codex Cloud's 872K (828.4K effective) maximum context window.",
+          descriptions: {
+            zh: "在 aeon_child Prewarm 中传入 config.model_context_window=872000，解锁 Codex Cloud 服务端最大 872K（95% 有效 828.4K）上下文窗口。",
           },
         },
         {
@@ -396,6 +420,8 @@ export async function CodexAeonPlugin({ client, magpie, directory, allowLocalFal
                 accountId: parsed.accountId,
                 email: parsed.email,
                 plan: parsed.plan,
+                userId: parsed.userId || "",
+                isFedramp: Boolean(parsed.isFedramp),
                 idToken: parsed.idToken,
                 source: "import",
               },
@@ -419,7 +445,7 @@ export async function CodexAeonPlugin({ client, magpie, directory, allowLocalFal
                 refresh: "",
                 expires: local.expires,
                 accountId: local.email || local.accountId || auth.accountId,
-                metadata: { ...md, accountId: local.accountId, email: local.email, plan: local.plan, idToken: local.idToken },
+                metadata: { ...md, accountId: local.accountId, email: local.email, plan: local.plan, userId: local.userId || md.userId || "", isFedramp: Boolean(local.isFedramp || md.isFedramp), idToken: local.idToken },
               }
             }
           } catch {}
@@ -433,7 +459,7 @@ export async function CodexAeonPlugin({ client, magpie, directory, allowLocalFal
           refresh: next.refreshToken,
           expires: next.expires,
           accountId: next.email || next.accountId || auth.accountId,
-          metadata: { ...md, accountId: next.accountId || md.accountId, email: next.email || md.email, plan: next.plan || md.plan, idToken: next.idToken || md.idToken },
+          metadata: { ...md, accountId: next.accountId || md.accountId, email: next.email || md.email, plan: next.plan || md.plan, userId: next.userId || md.userId || "", isFedramp: Boolean(next.isFedramp || md.isFedramp), idToken: next.idToken || md.idToken },
         }
       },
 
@@ -483,6 +509,7 @@ export async function CodexAeonPlugin({ client, magpie, directory, allowLocalFal
             if (!liveCred) return Response.json({ error: { message: "Account credentials unavailable" } }, { status: 401 })
             await persistRefreshedAuth(freshStored, liveCred)
 
+            const maxCtxEnabled = getBoolOption(magpie, "max_context_window", true)
             if (method === "GET" && /\/models\/?$/i.test(pathname)) {
               const live = await listLiveModels(liveCred, { signal, fetchImpl }).catch(() => [])
               signal?.throwIfAborted()
@@ -490,7 +517,45 @@ export async function CodexAeonPlugin({ client, magpie, directory, allowLocalFal
               const base = live.length ? live : DEFAULT_MODELS
               const seen = new Set(base.map((m) => m.id))
               const virtual = VIRTUAL_IMAGE_MODELS.filter((m) => !seen.has(m.id))
-              return Response.json(buildModelsListResponse([...base, ...virtual]))
+              return Response.json(buildModelsListResponse([...base, ...virtual], { maxContextWindow: maxCtxEnabled }))
+            }
+
+            const isImagesGen = /\/images\/generations\/?$/i.test(pathname)
+            const isImagesEdit = /\/images\/edits\/?$/i.test(pathname)
+            const isImagesEndpoint = isImagesGen || isImagesEdit
+            const contentType = String(readHeaderValue(init, input, "content-type") || "")
+            const isMultipart = contentType.toLowerCase().includes("multipart/form-data")
+
+            if (isImagesEndpoint && isMultipart) {
+              let rawBody = init.body
+              if (rawBody === undefined && input instanceof Request) {
+                rawBody = Buffer.from(await input.arrayBuffer())
+              }
+              signal?.throwIfAborted()
+              const imageRoute = String(readHeaderValue(init, input, "x-codex-image-route") || "auto").trim()
+              const defaults = {
+                defaultServiceTier: resolveDefaultServiceTier({
+                  modelId: "gpt-image-2",
+                  liveModels: liveModelsCache.get(sessionAccountId(liveCred)),
+                  ultrafastMode: getBoolOption(magpie, "ultrafast_mode", false),
+                  fastMode: getBoolOption(magpie, "fast_mode", false),
+                }),
+                headerServiceTier: readHeaderValue(init, input, "x-codex-service-tier"),
+                imageRoute,
+              }
+              return executeImagesRequest(rawBody, liveCred, {
+                contentType,
+                isEdit: isImagesEdit,
+                imageRoute,
+                warmPool: getBoolOption(magpie, "warm_thread_pool", true),
+                signal,
+                defaults,
+                sessionManager,
+                fetchImpl,
+                onComplete: request?.onComplete,
+                startTime,
+                onAdmissionStart: request?.onAdmissionStart,
+              })
             }
 
             // A gateway request has already parsed the JSON for routing/debug. Keep
@@ -516,7 +581,6 @@ export async function CodexAeonPlugin({ client, magpie, directory, allowLocalFal
               return Response.json({ error: { message: "Expected a JSON object", type: "invalid_request_error" } }, { status: 400 })
             }
 
-            const isImagesEndpoint = /\/images\/generations\/?$/i.test(pathname)
             const modelId = isImagesEndpoint ? body.model || "gpt-image-2" : body.model
             const liveModels = liveModelsCache.get(sessionAccountId(liveCred))
             const optionDefaultTier = resolveDefaultServiceTier({
@@ -528,9 +592,14 @@ export async function CodexAeonPlugin({ client, magpie, directory, allowLocalFal
               defaultEffort: resolveDefaultReasoningEffort({
                 modelId, liveModels, ultraEffort: getBoolOption(magpie, "ultra_effort", false),
               }),
+              headerEffort: readHeaderValue(init, input, "x-codex-reasoning-effort"),
               defaultServiceTier: optionDefaultTier,
               headerServiceTier: readHeaderValue(init, input, "x-codex-service-tier"),
+              defaultContextWindow: maxCtxEnabled ? MAX_MODEL_CONTEXT_WINDOW : null,
+              headerContextWindow: readHeaderValue(init, input, "x-codex-context-window"),
+              imageRoute: String(readHeaderValue(init, input, "x-codex-image-route") || "auto").trim(),
               reasoningSummary: getBoolOption(magpie, "reasoning_summary", true),
+              liveModels,
             }
             const warmPool = getBoolOption(magpie, "warm_thread_pool", true)
             // Usage reaches Magpie through each reply's own usage fields, which
@@ -538,29 +607,58 @@ export async function CodexAeonPlugin({ client, magpie, directory, allowLocalFal
             // sends on its own; calling it per turn would count turns twice.
 
             const onComplete = request?.onComplete
-            if (/\/images\/generations\/?$/i.test(pathname)) {
-              return executeImagesRequest(body, liveCred, { warmPool, signal, defaults, sessionManager, fetchImpl, onComplete, startTime, onAdmissionStart: request?.onAdmissionStart })
+            const runWithCred = async (credToUse) => {
+              if (isImagesEndpoint) {
+                return executeImagesRequest(body, credToUse, {
+                  contentType,
+                  isEdit: isImagesEdit,
+                  imageRoute: defaults.imageRoute,
+                  warmPool,
+                  signal,
+                  defaults,
+                  sessionManager,
+                  fetchImpl,
+                  onComplete,
+                  startTime,
+                  onAdmissionStart: request?.onAdmissionStart,
+                })
+              }
+
+              let parsed
+              if (/\/responses\/?$/i.test(pathname)) {
+                parsed = parseResponsesRequest(body, defaults)
+              } else if (/\/messages\/?$/i.test(pathname)) {
+                parsed = parseAnthropicRequest(body, defaults)
+              } else {
+                parsed = parseChatRequest(body, defaults)
+              }
+
+              return executeProtocolRequest(parsed, credToUse, {
+                warmPool,
+                sessionManager,
+                onComplete,
+                startTime,
+                replayHistory: request?.priorTurns,
+                onAdmissionStart: request?.onAdmissionStart,
+                fetchImpl,
+                signal,
+              })
             }
 
-            let parsed
-            if (/\/responses\/?$/i.test(pathname)) {
-              parsed = parseResponsesRequest(body, defaults)
-            } else if (/\/messages\/?$/i.test(pathname)) {
-              parsed = parseAnthropicRequest(body, defaults)
-            } else {
-              parsed = parseChatRequest(body, defaults)
+            const firstRes = await runWithCred(liveCred)
+            if (firstRes?.status === 401 && liveCred.owned && liveCred.refreshToken && !signal?.aborted) {
+              const renewed = await resolveUpstreamCredential(freshStored || stored, {
+                allowLocalFallback: false,
+                fetchImpl,
+                signal,
+                forceRefresh: true,
+              }).catch(() => null)
+              if (renewed?.accessToken && renewed.accessToken !== liveCred.accessToken) {
+                await persistRefreshedAuth(freshStored || stored, renewed)
+                return runWithCred(renewed)
+              }
             }
-
-            return executeProtocolRequest(parsed, liveCred, {
-              warmPool,
-              sessionManager,
-              onComplete,
-              startTime,
-              replayHistory: request?.priorTurns,
-              onAdmissionStart: request?.onAdmissionStart,
-              fetchImpl,
-              signal,
-            })
+            return firstRes
           },
         }
       },
@@ -569,7 +667,10 @@ export async function CodexAeonPlugin({ client, magpie, directory, allowLocalFal
     async config(config) {
       config.provider ??= {}
       const was = config.provider[PROVIDER_ID] ?? {}
-      const defaultMap = Object.fromEntries([...DEFAULT_MODELS, ...VIRTUAL_IMAGE_MODELS].map((m) => [m.id, toConfigModel(m)]))
+      const maxCtxEnabled = getBoolOption(magpie, "max_context_window", true)
+      const defaultMap = Object.fromEntries(
+        [...DEFAULT_MODELS, ...VIRTUAL_IMAGE_MODELS].map((m) => [m.id, toConfigModel(m, { maxContextWindow: maxCtxEnabled })]),
+      )
       config.provider[PROVIDER_ID] = {
         name: PROVIDER_NAME,
         npm: NPM_RESPONSES,
@@ -584,13 +685,15 @@ export async function CodexAeonPlugin({ client, magpie, directory, allowLocalFal
     provider: {
       id: PROVIDER_ID,
       async models(provider, { auth, signal } = {}) {
+        const maxCtxEnabled = getBoolOption(magpie, "max_context_window", true)
         const addVirtual = (map) => {
           for (const m of VIRTUAL_IMAGE_MODELS) {
-            if (!map[m.id]) map[m.id] = toRuntimeModel(m)
+            if (!map[m.id]) map[m.id] = toRuntimeModel(m, { maxContextWindow: maxCtxEnabled })
           }
           return map
         }
-        const withVirtual = (models) => addVirtual(Object.fromEntries(models.map((m) => [m.id, toRuntimeModel(m)])))
+        const withVirtual = (models) =>
+          addVirtual(Object.fromEntries(models.map((m) => [m.id, toRuntimeModel(m, { maxContextWindow: maxCtxEnabled })])))
         const cred = await resolveUpstreamCredential(auth, { allowLocalFallback: false, signal, fetchImpl }).catch(() => null)
         if (!cred) {
           if (Array.isArray(provider.models)) return withVirtual(provider.models)

@@ -53,6 +53,31 @@ const CSP_POLICY = [
   "frame-ancestors 'none'",
 ].join("; ")
 
+const CSP_POLICY_EMBED = [
+  "default-src 'none'",
+  "script-src 'self'",
+  "style-src 'self'",
+  "img-src 'self' data:",
+  "connect-src 'self'",
+  "form-action 'self'",
+  "base-uri 'none'",
+  "frame-ancestors 'self' http://127.0.0.1:* http://localhost:*",
+].join("; ")
+
+const HEALTH_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'
+
+function isLoopbackIp(ip) {
+  return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1"
+}
+
+function loopbackCorsHeaders(req) {
+  const origin = String(req.headers.origin || "").trim()
+  if (/^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/i.test(origin)) {
+    return { "Access-Control-Allow-Origin": origin, Vary: "Origin" }
+  }
+  return {}
+}
+
 const SECURITY_HEADERS = Object.freeze({
   "Content-Security-Policy": CSP_POLICY,
   "X-Content-Type-Options": "nosniff",
@@ -491,6 +516,7 @@ export class GatewayStateStore {
       options: {
         ultrafast_mode: parseBoolEnv("GATEWAY_ULTRAFAST_MODE", false),
         fast_mode: parseBoolEnv("GATEWAY_FAST_MODE", false),
+        max_context_window: parseBoolEnv("GATEWAY_MAX_CONTEXT_WINDOW", true),
         ultra_effort: parseBoolEnv("GATEWAY_ULTRA_EFFORT", false),
         reasoning_summary: parseBoolEnv("GATEWAY_REASONING_SUMMARY", true),
         warm_thread_pool: parseBoolEnv("GATEWAY_WARM_POOL", true),
@@ -556,6 +582,8 @@ export class GatewayStateStore {
             ultrafast_mode:
               typeof opts.ultrafast_mode === "boolean" ? opts.ultrafast_mode : defaults.options.ultrafast_mode,
             fast_mode: typeof opts.fast_mode === "boolean" ? opts.fast_mode : defaults.options.fast_mode,
+            max_context_window:
+              typeof opts.max_context_window === "boolean" ? opts.max_context_window : defaults.options.max_context_window,
             ultra_effort: typeof opts.ultra_effort === "boolean" ? opts.ultra_effort : defaults.options.ultra_effort,
             reasoning_summary:
               typeof opts.reasoning_summary === "boolean" ? opts.reasoning_summary : defaults.options.reasoning_summary,
@@ -754,7 +782,7 @@ export class GatewayStateStore {
 
   updateOptions(patch) {
     if (!patch || typeof patch !== "object") return { ...this.state.options }
-    for (const key of ["ultrafast_mode", "fast_mode", "ultra_effort", "reasoning_summary", "warm_thread_pool"]) {
+    for (const key of ["ultrafast_mode", "fast_mode", "max_context_window", "ultra_effort", "reasoning_summary", "warm_thread_pool"]) {
       if (typeof patch[key] === "boolean") {
         this.state.options[key] = patch[key]
       }
@@ -958,14 +986,19 @@ function sendJson(res, status, payload, extraHeaders = {}) {
   res.end(body)
 }
 
-function sendAsset(res, asset) {
+function sendAsset(res, asset, { embedMagpie = false } = {}) {
   if (res.headersSent || res.writableEnded) return
   const content = fs.readFileSync(asset.file)
-  res.writeHead(200, {
+  const headers = {
     ...SECURITY_HEADERS,
     "Content-Type": asset.contentType,
     "Content-Length": content.length,
-  })
+  }
+  if (embedMagpie) {
+    headers["Content-Security-Policy"] = CSP_POLICY_EMBED
+    delete headers["X-Frame-Options"]
+  }
+  res.writeHead(200, headers)
   res.end(content)
 }
 
@@ -1022,6 +1055,7 @@ function normalizeGatewayPath(pathname) {
   if (pathname === "/chat/completions" || pathname === "/v1/chat/completions") return "/v1/chat/completions"
   if (pathname === "/messages" || pathname === "/v1/messages") return "/v1/messages"
   if (pathname === "/images/generations" || pathname === "/v1/images/generations") return "/v1/images/generations"
+  if (pathname === "/images/edits" || pathname === "/v1/images/edits") return "/v1/images/edits"
   return null
 }
 
@@ -1423,7 +1457,19 @@ export async function createGatewayServer({
 
     try {
       if (method === "GET" && Object.prototype.hasOwnProperty.call(UI_ASSETS, pathname)) {
-        return sendAsset(res, UI_ASSETS[pathname])
+        const embedMagpie = isLoopbackIp(clientIp) && urlObj.searchParams.get("embed") === "magpie"
+        return sendAsset(res, UI_ASSETS[pathname], { embedMagpie })
+      }
+
+      if (method === "GET" && pathname === "/health.svg") {
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          ...loopbackCorsHeaders(req),
+          "Content-Type": "image/svg+xml; charset=utf-8",
+          "Content-Length": Buffer.byteLength(HEALTH_SVG),
+        })
+        res.end(HEALTH_SVG)
+        return
       }
 
       if (method === "GET" && pathname === "/health") {
@@ -1433,13 +1479,19 @@ export async function createGatewayServer({
           fetchImpl,
           signal: reqAbort.signal,
         }).catch(() => null)
-        return sendJson(res, 200, {
-          ok: true,
-          service: "opencode-codex-aeon-auth",
-          provider: PROVIDER_ID,
-          accountCount: store.listAccounts().length,
-          signedIn: Boolean(resolved?.accessToken),
-        })
+        return sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            service: "opencode-codex-aeon-auth",
+            provider: PROVIDER_ID,
+            accountCount: store.listAccounts().length,
+            enabledAccountCount: store.listAccounts().filter((a) => a.enabled).length,
+            signedIn: Boolean(resolved?.accessToken),
+          },
+          loopbackCorsHeaders(req),
+        )
       }
 
       if (method === "GET" && pathname === "/ui/session") {
@@ -1869,7 +1921,11 @@ export async function createGatewayServer({
       let previousResponseId, parsedBody
       let sessionKey = ""
       let toolCallIds = []
-      if (method === "POST" && bodyBuf.length > 0) {
+      const contentType = String(req.headers["content-type"] || "")
+      const isMultipartImage =
+        (targetPath === "/v1/images/generations" || targetPath === "/v1/images/edits") &&
+        contentType.toLowerCase().includes("multipart/form-data")
+      if (method === "POST" && bodyBuf.length > 0 && !isMultipartImage) {
         try {
           parsedBody = JSON.parse(bodyBuf.toString("utf8"))
           reqModel = String(parsedBody?.model || "")
@@ -1887,13 +1943,25 @@ export async function createGatewayServer({
         } catch {
           return sendJson(res, 400, { error: { message: "Invalid JSON request body", type: "invalid_request_error" } })
         }
+      } else if (isMultipartImage) {
+        reqModel = "gpt-image-2"
+        normModel = normalizeModelKey(reqModel)
+        if (defaultRoute) sessionKey = extractSessionKey(req, null)
       } else if (defaultRoute) {
         sessionKey = extractSessionKey(req, null)
       }
       const scopedSessionKey = sessionKey ? `${normModel}\0${sessionKey}` : ""
 
       const forwardHeaders = new Headers()
-      for (const hName of ["content-type", "accept", "x-codex-service-tier", "anthropic-version"]) {
+      for (const hName of [
+        "content-type",
+        "accept",
+        "x-codex-service-tier",
+        "x-codex-context-window",
+        "x-codex-reasoning-effort",
+        "x-codex-image-route",
+        "anthropic-version",
+      ]) {
         const val = req.headers[hName]
         if (typeof val === "string" && val.trim()) {
           forwardHeaders.set(hName, val)

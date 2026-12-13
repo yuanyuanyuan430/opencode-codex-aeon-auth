@@ -770,6 +770,11 @@ test("gateway catalog reports observed windows and highest-effort mode leaves ex
     store.upsertAccount({ label: "fixture", auth: { access: "fixture", accountId: "fixture" } })
     store.updateOptions({ ultra_effort: true, fast_mode: true, ultrafast_mode: true, warm_thread_pool: false })
     const headers = { authorization: "Bearer " + apiKey, "content-type": "application/json" }
+    const maxRes = await fetch(baseUrl + "/v1/models", { headers })
+    const maxRows = (await maxRes.json()).data
+    assert.equal(maxRows.find((m) => m.id === "gpt-6.2-sol").context_length, 872000)
+    assert.equal(maxRows.find((m) => m.id === "gpt-6.2-astra").context_length, 872000)
+    store.updateOptions({ max_context_window: false })
     const res = await fetch(baseUrl + "/v1/models", { headers })
     const rows = (await res.json()).data
     assert.equal(rows.find((m) => m.id === "gpt-6.2-sol").context_length, 475000)

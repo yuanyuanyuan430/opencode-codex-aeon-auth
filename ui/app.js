@@ -114,6 +114,7 @@ function renderStatus(data) {
   const opts = data?.options || {}
   $("opt-ultrafast-mode").checked = Boolean(opts.ultrafast_mode)
   $("opt-fast-mode").checked = Boolean(opts.fast_mode)
+  if ($("opt-max-context")) $("opt-max-context").checked = opts.max_context_window !== false
   $("opt-ultra-effort").checked = Boolean(opts.ultra_effort)
   $("opt-reasoning-summary").checked = opts.reasoning_summary !== false
   $("opt-warm-pool").checked = opts.warm_thread_pool !== false
@@ -122,7 +123,7 @@ function renderStatus(data) {
 function renderModels(list) {
   const select = $("test-model")
   select.replaceChildren()
-  const items = Array.isArray(list) && list.length > 0 ? list : [{ id: "gpt-6.2-sol" }, { id: "gpt-6.2-astra" }]
+  const items = Array.isArray(list) && list.length > 0 ? list : [{ id: "gpt-6.3-astra" }, { id: "gpt-6.2-sol" }, { id: "gpt-6.2-astra" }]
   for (const m of items) {
     const opt = document.createElement("option")
     opt.value = m.id
@@ -856,6 +857,7 @@ document.addEventListener("DOMContentLoaded", () => {
         body: JSON.stringify({
           ultrafast_mode: $("opt-ultrafast-mode").checked,
           fast_mode: $("opt-fast-mode").checked,
+          max_context_window: $("opt-max-context") ? $("opt-max-context").checked : true,
           ultra_effort: $("opt-ultra-effort").checked,
           reasoning_summary: $("opt-reasoning-summary").checked,
           warm_thread_pool: $("opt-warm-pool").checked,

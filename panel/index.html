@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codex Aeon</title>
+<style>
+  :root {
+    color-scheme: light;
+    --surface: rgba(255, 255, 255, 0.86);
+    --border: rgba(0, 0, 0, 0.08);
+    --text: #1d1d1f;
+    --text-secondary: #6e6e73;
+    --accent: #0071e3;
+    --accent-hover: #0077ed;
+    --ok: #34c759;
+    --warn: #ff9500;
+    --idle: #86868b;
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+    --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --surface: rgba(35, 35, 38, 0.82);
+      --border: rgba(255, 255, 255, 0.09);
+      --text: #f5f5f7;
+      --text-secondary: rgba(235, 235, 245, 0.6);
+      --accent: #0a84ff;
+      --accent-hover: #2997ff;
+      --ok: #30d158;
+      --warn: #ff9f0a;
+      --idle: rgba(235, 235, 245, 0.36);
+    }
+  }
+  html[data-theme="dark"] {
+    color-scheme: dark;
+    --surface: rgba(35, 35, 38, 0.82);
+    --border: rgba(255, 255, 255, 0.09);
+    --text: #f5f5f7;
+    --text-secondary: rgba(235, 235, 245, 0.6);
+    --accent: #0a84ff;
+    --accent-hover: #2997ff;
+    --ok: #30d158;
+    --warn: #ff9f0a;
+    --idle: rgba(235, 235, 245, 0.36);
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  body { margin: 0; padding: 8px 2px; font: 12.5px/1.45 var(--font-sans); background: transparent; color: var(--text); -webkit-font-smoothing: antialiased; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    padding: 11px 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--idle); flex-shrink: 0; }
+  .dot.ok { background: var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .meta { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .title { font-size: 13px; font-weight: 500; letter-spacing: -0.01em; }
+  .endpoint { font: 11.5px/1.35 var(--font-mono); font-variant-numeric: tabular-nums; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  a.btn {
+    text-decoration: none; background: var(--accent); color: #fff; height: 28px; padding: 0 11px;
+    border-radius: 7px; font-size: 12px; font-weight: 500; white-space: nowrap;
+    display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; transition: background-color .15s ease;
+  }
+  a.btn:hover { background: var(--accent-hover); }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="left">
+      <span id="dot" class="dot" aria-hidden="true"></span>
+      <div class="meta">
+        <span class="title">Codex Aeon 增强网关</span>
+        <span id="desc" class="endpoint">http://127.0.0.1:14327/v1</span>
+      </div>
+    </div>
+    <a class="btn" id="open" href="http://127.0.0.1:14327/" target="_blank" rel="noreferrer">
+      <span>打开控制台</span>
+    </a>
+  </div>
+  <script src="_magpie/bridge.js"></script>
+  <script>
+    (async () => {
+      let port = 14327
+      try {
+        const info = await window.magpie?.ready
+        if (typeof info?.dark === "boolean") {
+          document.documentElement.setAttribute("data-theme", info.dark ? "dark" : "light")
+        }
+      } catch {}
+      try {
+        const opts = await window.magpie?.options?.get?.()
+        const n = Number(opts?.port)
+        if (Number.isInteger(n) && n > 0 && n < 65536) port = n
+      } catch {}
+      const link = document.getElementById("open")
+      const desc = document.getElementById("desc")
+      const dot = document.getElementById("dot")
+      if (link) link.href = `http://127.0.0.1:${port}/`
+      if (desc) desc.textContent = `http://127.0.0.1:${port}/v1`
+      try {
+        const ctl = new AbortController()
+        const t = setTimeout(() => ctl.abort(), 1500)
+        const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: ctl.signal })
+        clearTimeout(t)
+        if (res.ok) {
+          const data = await res.json().catch(() => ({}))
+          if (dot) dot.className = data.enabledAccountCount > 0 ? "dot ok" : "dot warn"
+          if (desc && typeof data.accountCount === "number") {
+            desc.textContent = `127.0.0.1:${port}/v1 · ${data.enabledAccountCount ?? 0}/${data.accountCount} 账号启用`
+          }
+        }
+      } catch {}
+    })()
+  </script>
+</body>
+</html>
